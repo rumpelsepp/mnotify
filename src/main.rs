@@ -850,6 +850,7 @@ async fn run_migrate(
         rooms,
         keep_old,
         allow_incomplete,
+        sync_settings,
     };
     let result = migrate::migrate(&old, &new, &opts).await;
 

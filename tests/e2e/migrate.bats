@@ -19,7 +19,7 @@ setup() {
     login b1 "$bob"
     # The new account needs a key backup for the copied keys; the old one
     # has one, too, so its keys come from there.
-    mn_on a -p new recovery enable >/dev/null
+    new_recovery_key=$(mn_on a -p new recovery enable)
     mn_on a -p old recovery enable >/dev/null
 }
 
@@ -67,13 +67,45 @@ members() {
     assert_equal "$(members "$room")" "$(printf '%s\n' "$alice_new" "$bob" | sort | paste -sd ' ')"
 
     # The new account reads the messages from before it joined.
-    run --separate-stderr mn_on a -p new --json messages --room "$room"
+    run --separate-stderr mn_on a -p new --json messages --room "$room" --limit 100
     assert_success
     assert_equal "$(contents | jq -r '[.[].body] | join(",")')" "before 1,before 2"
 
     # It has the room as DM with Bob.
     run api2 "$(token_in new)" "/user/$alice_new/account_data/m.direct"
     assert_equal "$(jq -r --arg bob "$bob" '.[$bob] | join(",")' <<<"$output")" "$room"
+}
+
+@test "another device of the new account reads the history via its key backup" {
+    dm_with_bob
+    mn_on a migrate --from old --to new >/dev/null
+
+    mn_on c -p new login "$alice_new" --homeserver "$E2E_HOMESERVER2" --device-name c \
+        <<<"$(password_of "$alice_new")" 2>/dev/null
+    mn_on c -p new recovery recover <<<"$new_recovery_key"
+
+    run --separate-stderr mn_on c -p new --json messages --room "$room" --limit 100
+    assert_success
+    assert_equal "$(contents | jq -r '[.[].body] | join(",")')" "before 1,before 2"
+}
+
+@test "history hidden from the new account keeps the old one in the room" {
+    dm_with_bob
+    client_api "$(token_of b1)" "/rooms/$room/state/m.room.history_visibility/" \
+        -X PUT --data '{"history_visibility": "joined"}' >/dev/null
+
+    run --separate-stderr mn_on a --json migrate --from old --to new
+    assert_failure
+    entry=$(jq -c --arg room "$room" '.[] | select(.room_id == $room)' <<<"$output")
+    assert [ "$(jq -r .missing_events <<<"$entry")" -gt 0 ]
+    assert_equal "$(jq -r .step <<<"$entry")" joined
+    assert_equal "$(members "$room")" \
+        "$(printf '%s\n' "$alice_new" "$alice_old" "$bob" | sort | paste -sd ' ')"
+
+    # Unless explicitly accepted.
+    run --separate-stderr mn_on a migrate --from old --to new --allow-incomplete
+    assert_success
+    assert_equal "$(members "$room")" "$(printf '%s\n' "$alice_new" "$bob" | sort | paste -sd ' ')"
 }
 
 @test "the report says what was done, in JSON with the counts" {
