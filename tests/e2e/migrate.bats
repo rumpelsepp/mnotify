@@ -49,8 +49,10 @@ dm_with_bob() {
     mn_on b1 send --room "$room" "before 2" >/dev/null
 }
 
+# members ROOM: the joined members, as the server knows them (`mn room info`
+# also lists those who left).
 members() {
-    mn_on b1 --json room info --room "$1" | jq -r '[.members[].user_id] | sort | join(" ")'
+    client_api "$(token_of b1)" "/rooms/$1/joined_members" | jq -r '.joined | keys | sort | join(" ")'
 }
 
 @test "a DM moves to the new account with history and keys, the old one leaves" {
