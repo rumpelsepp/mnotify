@@ -28,7 +28,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, bail};
-use matrix_sdk::deserialized_responses::TimelineEventKind;
+use matrix_sdk::config::SyncSettings;
+use matrix_sdk::deserialized_responses::{TimelineEventKind, UnableToDecryptReason};
 use matrix_sdk::room::MessagesOptions;
 use matrix_sdk::ruma::api::client::membership::invite_user::v3::{
     self as invite_user, InvitationRecipient, InviteUserId,
@@ -47,6 +48,7 @@ use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
 use crate::client::Client;
+use crate::client::sync::Scope;
 use crate::output::{self, Output};
 
 /// How often and how long to wait for the invite to reach the new server.
@@ -70,6 +72,8 @@ pub(crate) struct Options {
     pub(crate) keep_old: bool,
     /// Leave even if the new account misses events or keys.
     pub(crate) allow_incomplete: bool,
+    /// For catching up on a room the new account just joined.
+    pub(crate) sync_settings: SyncSettings,
 }
 
 /// The last step completed for a room; the steps run in this order.
@@ -446,6 +450,17 @@ impl RoomCtx<'_> {
             advance(state, Step::PowerLevel)?;
         }
         let new_room = self.join().await?;
+        // Before the keys are imported: the import judges each key's sender
+        // by the devices and cross-signing known at that moment, and does
+        // not look again once they are known. Catching up on the room makes
+        // the new account fetch those of all members.
+        self.new
+            .catch_up(
+                Scope::Room(new_room.room_id()),
+                self.opts.sync_settings.clone(),
+            )
+            .await
+            .context("cannot catch up on the room as the new account")?;
         if state.step < Step::Joined {
             advance(state, Step::Joined)?;
         }
@@ -572,9 +587,11 @@ impl RoomCtx<'_> {
         let (missing, undecryptable) = loop {
             let new_history = History::fetch(new_room).await?;
             let missing = old_history.ids.difference(&new_history.ids).count();
+            // Lacking the key, not trust: whether a key's sender is trusted
+            // enough is up to the client (mn is strict, see `Client::new`).
             let undecryptable = old_history
                 .decrypted
-                .difference(&new_history.decrypted)
+                .intersection(&new_history.missing_key)
                 .count();
             if (missing == 0 && undecryptable == 0) || attempt == VERIFY_ATTEMPTS {
                 break (missing, undecryptable);
@@ -691,6 +708,8 @@ struct History {
     ids: HashSet<OwnedEventId>,
     /// Encrypted events this account can decrypt.
     decrypted: HashSet<OwnedEventId>,
+    /// Encrypted events this account cannot decrypt for lack of the key.
+    missing_key: HashSet<OwnedEventId>,
 }
 
 impl History {
@@ -701,6 +720,7 @@ impl History {
         let mut history = Self {
             ids: HashSet::new(),
             decrypted: HashSet::new(),
+            missing_key: HashSet::new(),
         };
         let mut from = None;
         loop {
@@ -722,8 +742,20 @@ impl History {
                         _ => continue,
                     },
                 };
-                if let TimelineEventKind::Decrypted(_) = event.kind {
-                    history.decrypted.insert(id.clone());
+                match &event.kind {
+                    TimelineEventKind::Decrypted(_) => {
+                        history.decrypted.insert(id.clone());
+                    }
+                    TimelineEventKind::UnableToDecrypt { utd_info, .. }
+                        if matches!(
+                            utd_info.reason,
+                            UnableToDecryptReason::MissingMegolmSession { .. }
+                                | UnableToDecryptReason::UnknownMegolmMessageIndex
+                        ) =>
+                    {
+                        history.missing_key.insert(id.clone());
+                    }
+                    _ => {}
                 }
                 history.ids.insert(id);
             }

@@ -28,6 +28,7 @@ management beyond creating and joining rooms. What it does support, using the ca
 | Threads | ✅ supported | Start or continue a thread with `send --thread` (text, notices, files), read one with `messages --thread`; replies stay in their thread |
 | Spaces | ✗ | Spaces are flagged in `mn room list`, nothing more |
 | Multiple accounts | ✅ supported | One login per profile, select with `-p`/`--profile`; also several devices of one account side by side |
+| Account migration | ✅ supported | `mn migrate` moves an account's rooms, history and room keys to a new account, e.g. on another homeserver |
 | Invisible crypto (MSC4153) | ✅ supported | Room keys only for cross-signed devices, messages from other devices are ignored; `mn` cross-signs a new account itself |
 | Sliding sync | ✅ supported | Simplified sliding sync (MSC4186) where the homeserver offers it, `/v3/sync` otherwise |
 | Voice / video calls | ✗ | Out of scope |
@@ -239,6 +240,60 @@ instead.
 
 `mn recovery status` reports the current state.
 
+## Moving to a new account
+
+When a homeserver is shut down, its accounts stay members of every room
+they were in, forever: their `join` stays in the room state. A DM then has
+four members once both sides have new accounts, and clients that count
+members (Element X) show it as a group. Kicking does not help either: DMs are
+created with equal power levels, and in room version 12 the creator cannot be
+kicked at all. The old account has to leave each room itself, while its
+server still runs. `mn migrate` does that, together with everything that has
+to happen before:
+
+```
+$ mn -p old login @alice:old.example.org
+$ mn -p old recovery recover          # so the old room keys come from its backup
+$ mn -p new login @alice:new.example.org
+$ mn -p new recovery enable           # or `recover`: the copied keys go into this backup
+$ mn migrate --from old --to new --dry-run
+$ mn migrate --from old --to new
+```
+
+Per room of the old account:
+
+1. the old account invites the new one,
+2. raises it to its own power level (impossible once it has left; a room
+   version 12 creator's infinite level becomes the highest level in the room,
+   at least 100),
+3. the new account joins via the old server,
+4. the room keys of the old account, including those from its key backup,
+   are copied to the new account and uploaded to the new key backup, where
+   the new account's other devices (Element) find them,
+5. both accounts page through the whole history. This is also what makes the
+   new homeserver backfill it: on joining it only fetches the room state, and
+   events it has not fetched by the time the old server is gone are lost if
+   no other server has them. The room counts as verified if the new account
+   sees every event the old one sees and has the key for every event the old
+   one can decrypt,
+6. a DM of the old account (`m.direct`) becomes a DM of the new one,
+7. the old account leaves, only if the room was verified.
+
+Each step is idempotent and the progress is kept per room in
+`$XDG_STATE_HOME/mnotify/<old profile>/migrate/<new user>.json`: if a run
+stops or a room is not verified yet (the new server is still backfilling),
+run it again. `--room` limits a run to some rooms, `--keep-old` does
+everything but leave. If the room's history visibility is `joined` or
+`invited`, the new account cannot see the history before its invite, so
+verification fails; `--allow-incomplete` leaves anyway.
+
+Once DM partners have migrated as well, `mn -p new room fix-direct` points
+each DM at the room's current members, i.e. from their old to their new
+account. A DM becomes a two-person room again only after both sides have
+migrated; a partner who never does stays in it as a ghost, and the only
+remedy is a new DM. None of this works without federation between the old
+and the new homeserver.
+
 ## Command overview
 
 | Command | Purpose |
@@ -253,6 +308,8 @@ instead.
 | `mn redact` | Delete an event |
 | `mn typing` | Show / hide the typing indicator |
 | `mn verify`, `mn recovery` | Device verification and key backup |
+| `mn migrate --from <profile> --to <profile>` | Move all rooms to another account, see [Moving to a new account](#moving-to-a-new-account) |
+| `mn room fix-direct` | Point each DM at the room's current members |
 | `mn whoami`, `mn homeserver` | Account and server info |
 | `mn clean <user>` | Delete local state without contacting the server |
 
@@ -293,7 +350,7 @@ $ just ci         # all of the above
 
 `tests/e2e` holds a [bats](https://bats-core.readthedocs.io/) suite that runs
 the release binary against a throwaway Synapse in a podman container
-(`PODMAN=docker` works too). It needs `bats`, `bats-assert`, `bats-support`,
+(`PODMAN=docker` works too), plus a second one it federates with for `mn migrate`. It needs `bats`, `bats-assert`, `bats-support`,
 `jq`, `curl` and [`uv`](https://docs.astral.sh/uv/) (test users are created
 with [synadm](https://codeberg.org/synadm/synadm) via `uvx`). It runs once
 with sliding sync and once with `/v3/sync`; while Synapse is up
@@ -379,6 +436,7 @@ All state lives in one directory per profile, `$XDG_STATE_HOME/mnotify/$PROFILE/
 - `$PROFILE/$USER_ID/session.json` -- session + store passphrase, only if no keyring is used.
 - `$PROFILE/$USER_ID/store/` -- the SQLite state/crypto store, encrypted with the store passphrase.
 - `$PROFILE/$USER_ID/lock` -- held by the running `mn` process, see [Concurrent invocations](#concurrent-invocations).
+- `$PROFILE/migrate/$NEW_USER_ID.json` -- progress of `mn migrate` from this profile, see [Moving to a new account](#moving-to-a-new-account).
 
 In the system keyring, the secrets are stored under the service `mnotify`
 (profile `default`) or `mnotify/$PROFILE`, with the user ID as the account.
