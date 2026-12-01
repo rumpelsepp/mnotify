@@ -33,6 +33,7 @@ use matrix_sdk::room::MessagesOptions;
 use matrix_sdk::ruma::api::client::membership::invite_user::v3::{
     self as invite_user, InvitationRecipient, InviteUserId,
 };
+use matrix_sdk::ruma::api::client::membership::joined_members::v3 as joined_members;
 use matrix_sdk::ruma::api::client::membership::leave_room::v3 as leave_room;
 use matrix_sdk::ruma::events::GlobalAccountDataEventType;
 use matrix_sdk::ruma::events::direct::{DirectEventContent, OwnedDirectUserIdentifier};
@@ -40,7 +41,7 @@ use matrix_sdk::ruma::events::room::history_visibility::HistoryVisibility;
 use matrix_sdk::ruma::events::room::member::MembershipState;
 use matrix_sdk::ruma::events::room::power_levels::UserPowerLevel;
 use matrix_sdk::ruma::{Int, OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, UserId, int};
-use matrix_sdk::{Room, RoomMemberships, RoomState};
+use matrix_sdk::{Room, RoomState};
 use rand::distr::{Alphanumeric, SampleString};
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
@@ -463,7 +464,7 @@ impl RoomCtx<'_> {
         }
         if state.step < Step::Direct {
             if state.direct {
-                let changed = sync_direct_targets(self.new, &new_room).await?;
+                let changed = sync_direct_targets(self.new, &new_room, self.old_user).await?;
                 if changed.is_some() {
                     notes.push("marked as DM".into());
                 }
@@ -787,15 +788,23 @@ fn direct_targets(direct: &DirectEventContent, room_id: &RoomId) -> BTreeSet<Str
         .collect()
 }
 
-/// The other joined and invited members of a room.
-async fn other_members(client: &Client, room: &Room) -> anyhow::Result<BTreeSet<OwnedUserId>> {
+/// The other joined members of a room, apart from `except`, fresh from the
+/// server: the local member list is only loaded once and may miss recent
+/// joins and leaves.
+async fn other_members(
+    client: &Client,
+    room: &Room,
+    except: Option<&UserId>,
+) -> anyhow::Result<BTreeSet<OwnedUserId>> {
     let me = client.user_id().context("not logged in")?;
-    Ok(room
-        .members(RoomMemberships::ACTIVE)
-        .await?
-        .into_iter()
-        .map(|m| m.user_id().to_owned())
-        .filter(|u| u != me)
+    let response = client
+        .send(joined_members::Request::new(room.room_id().to_owned()))
+        .await
+        .with_context(|| format!("cannot list the members of {}", room.room_id()))?;
+    Ok(response
+        .joined
+        .into_keys()
+        .filter(|u| u != me && Some(&**u) != except)
         .collect())
 }
 
@@ -808,12 +817,16 @@ pub(crate) struct DirectChange {
     after: BTreeSet<String>,
 }
 
-/// Mark `room` as DM with its current other members (step 6). Returns the
-/// change, if any.
-async fn sync_direct_targets(client: &Client, room: &Room) -> anyhow::Result<Option<DirectChange>> {
+/// Mark `room` as DM with its current other members but `except` (step 6:
+/// the old account, which is about to leave). Returns the change, if any.
+async fn sync_direct_targets(
+    client: &Client,
+    room: &Room,
+    except: &UserId,
+) -> anyhow::Result<Option<DirectChange>> {
     let mut direct = fetch_direct(client).await?;
     let before = direct_targets(&direct, room.room_id());
-    let targets = other_members(client, room).await?;
+    let targets = other_members(client, room, Some(except)).await?;
     if !set_direct_targets(&mut direct, room.room_id(), &targets) {
         return Ok(None);
     }
@@ -861,7 +874,7 @@ pub(crate) async fn fix_direct(client: &Client, dry_run: bool) -> anyhow::Result
         if room.state() != RoomState::Joined {
             continue;
         }
-        let targets = other_members(client, &room).await?;
+        let targets = other_members(client, &room, None).await?;
         // A DM everyone else left stays one; there is nobody to point to.
         if targets.is_empty() {
             continue;
