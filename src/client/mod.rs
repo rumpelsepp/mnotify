@@ -23,6 +23,7 @@ pub(crate) use room::{Addressing, NewRoom, Relation, TextKind};
 
 pub(crate) struct Client {
     inner: MatrixClient,
+    profile: profile::Profile,
     /// Held for the client's whole lifetime, see `AccountLock`.
     _lock: lock::AccountLock,
     user_id: OwnedUserId,
@@ -36,12 +37,13 @@ impl Client {
     /// Without a `homeserver` URL it is discovered from the user's server name
     /// (`.well-known`), falling back to `https://<server name>`.
     pub(crate) async fn new(
+        profile: profile::Profile,
         user_id: OwnedUserId,
         device_name: String,
         homeserver: Option<&str>,
     ) -> anyhow::Result<Self> {
-        let lock = lock::AccountLock::acquire(&user_id).await?;
-        let persisted = session::load_or_init(&user_id)?;
+        let lock = lock::AccountLock::acquire(&profile, &user_id).await?;
+        let persisted = session::load_or_init(&profile, &user_id)?;
 
         // Several `mn` processes may share the store (e.g. overlapping cron
         // jobs). The SDK's cross-process locks only work if every process
@@ -70,7 +72,7 @@ impl Client {
         })
         .cross_process_store_config(CrossProcessLockConfig::multi_process(&lock_holder))
         .sqlite_store(
-            session::state_db_path(&user_id)?,
+            session::state_db_path(&profile, &user_id)?,
             Some(&persisted.store_passphrase),
         );
 
@@ -82,6 +84,7 @@ impl Client {
 
         let client = Self {
             inner: builder.build().await?,
+            profile,
             _lock: lock,
             user_id,
             device_name,
@@ -91,12 +94,13 @@ impl Client {
         // Persist a rotated access/refresh token synchronously whenever
         // matrix-sdk refreshes it, so the next `mn` invocation still works.
         let user_id = client.user_id.clone();
+        let profile = client.profile.clone();
         client.inner.set_session_callbacks(
             Box::new({
-                let user_id = user_id.clone();
-                move |_| session::stored_tokens(&user_id).map_err(Into::into)
+                let (profile, user_id) = (profile.clone(), user_id.clone());
+                move |_| session::stored_tokens(&profile, &user_id).map_err(Into::into)
             }),
-            Box::new(move |c| session::resave_session(&user_id, &c).map_err(Into::into)),
+            Box::new(move |c| session::resave_session(&profile, &user_id, &c).map_err(Into::into)),
         )?;
 
         // OAuth refresh tokens are single-use: two processes refreshing at the
@@ -117,18 +121,31 @@ impl Client {
         Ok(client)
     }
 
-    /// Build a client from the persisted `meta.json`.
-    pub(crate) async fn from_meta() -> anyhow::Result<Self> {
-        if !session::Meta::exists()? {
+    /// Build a client from the persisted `meta.json` of `profile`.
+    pub(crate) async fn from_meta(profile: &profile::Profile) -> anyhow::Result<Self> {
+        if !session::Meta::exists(profile)? {
+            let p = match profile.name() {
+                profile::DEFAULT => String::new(),
+                name => format!("-p {name} "),
+            };
             bail!(
-                "profile \"{}\" is not logged in; run `mn login @user:example.org` first",
-                profile::name()
+                "profile \"{profile}\" is not logged in; run `mn {p}login @user:example.org` first"
             );
         }
-        let meta = session::Meta::load()?;
-        let mut client = Self::new(meta.user_id, meta.device_name, Some(&meta.homeserver)).await?;
+        let meta = session::Meta::load(profile)?;
+        let mut client = Self::new(
+            profile.clone(),
+            meta.user_id,
+            meta.device_name,
+            Some(&meta.homeserver),
+        )
+        .await?;
         client.sliding_sync = meta.sliding_sync;
         Ok(client)
+    }
+
+    pub(crate) fn profile(&self) -> &profile::Profile {
+        &self.profile
     }
 
     pub(crate) fn logged_in(&self) -> bool {

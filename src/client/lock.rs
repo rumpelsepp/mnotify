@@ -8,14 +8,13 @@ use anyhow::Context;
 use matrix_sdk::ruma::UserId;
 use tracing::{info, warn};
 
-use super::session::state_file;
+use super::profile::Profile;
 
 /// After this long, waiting for the lock is logged as a warning instead of
 /// an info message: the other process may be a `mn sync` that never ends.
 const WARN_AFTER: Duration = Duration::from_secs(10);
 
-/// An exclusive lock on the local state of one account in the selected
-/// profile, held until dropped (i.e. until the process exits). Other profiles,
+/// An exclusive lock on the local state of one account in one profile, held until dropped (i.e. until the process exits). Other profiles,
 /// even of the same account, have their own store and lock.
 ///
 /// The crypto store must not be used by two processes at once: each one
@@ -31,10 +30,10 @@ pub(crate) struct AccountLock {
 
 impl AccountLock {
     /// Take the lock of `user_id`, waiting as long as another process holds it.
-    pub(crate) async fn acquire(user_id: &UserId) -> anyhow::Result<Self> {
+    pub(crate) async fn acquire(profile: &Profile, user_id: &UserId) -> anyhow::Result<Self> {
         // Next to the store, not in it: `mn clean` deletes the store, and a
         // new lock file would let a waiting process run beside a new one.
-        let path = state_file(Path::new(user_id.as_str()).join("lock"))?;
+        let path = profile.state_file(Path::new(user_id.as_str()).join("lock"))?;
         let file = fs::OpenOptions::new()
             .read(true)
             .write(true)

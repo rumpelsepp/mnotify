@@ -25,6 +25,22 @@ synadm() {
     $E2E_SYNADM --config-file "$E2E_SYNADM_CONFIG" --batch "$@"
 }
 
+E2E_HOMESERVER2=${E2E_HOMESERVER2:-http://localhost:8009}
+
+# Skip the test unless the second homeserver is up (see synapse.sh).
+require_homeserver2() {
+    [[ -s ${E2E_SYNADM2_CONFIG:-} ]] || skip "second homeserver not running"
+}
+
+# Like `new_user`, on the second homeserver (server name localhost:8449).
+new_user2() {
+    local localpart="$1-${BATS_SUITE_TEST_NUMBER:-0}-$RANDOM$RANDOM"
+    local user_id="@$localpart:${E2E_SERVER_NAME2:-localhost:8449}"
+    $E2E_SYNADM --config-file "$E2E_SYNADM2_CONFIG" --batch \
+        user modify "$user_id" --password "$(password_of "$user_id")" >/dev/null
+    echo "$user_id"
+}
+
 password_of() {
     local localpart=${1#@}
     echo "pw-${localpart%%:*}"
@@ -54,6 +70,13 @@ login() {
 # login_profile DEVICE PROFILE USER: like `login`, into PROFILE of DEVICE.
 login_profile() {
     mn_on "$1" -p "$2" login "$3" --homeserver "$E2E_HOMESERVER" --device-name "$1-$2" \
+        <<<"$(password_of "$3")" 2>/dev/null
+}
+
+# login_profile2 DEVICE PROFILE USER: like `login_profile`, on the second
+# homeserver.
+login_profile2() {
+    mn_on "$1" -p "$2" login "$3" --homeserver "$E2E_HOMESERVER2" --device-name "$1-$2" \
         <<<"$(password_of "$3")" 2>/dev/null
 }
 
