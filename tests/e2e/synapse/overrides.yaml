@@ -11,20 +11,16 @@ rc_login:
   failed_attempts: {per_second: 1000, burst_count: 1000}
 rc_joins:
   local: {per_second: 1000, burst_count: 1000}
+  remote: {per_second: 1000, burst_count: 1000}
 rc_invites:
   per_room: {per_second: 1000, burst_count: 1000}
   per_user: {per_second: 1000, burst_count: 1000}
 rc_key_requests: {per_second: 1000, burst_count: 1000}
 rc_room_creation: {per_second: 1000, burst_count: 1000}
 rc_media_create: {per_second: 1000, burst_count: 1000}
-# Replaces the generated listener (YAML: the last key wins): IPv4 only, as
-# containers without IPv6 cannot bind "::".
-listeners:
-  - port: 8008
-    type: http
-    tls: false
-    bind_addresses: ["0.0.0.0"]
-    x_forwarded: true
-    resources:
-      - names: [client, federation]
-        compress: false
+# Federation among the suite's servers, all on localhost with self-signed
+# certificates, and with nobody else.
+federation_verify_certificates: false
+ip_range_whitelist: ["127.0.0.0/8"]
+trusted_key_servers: []
+suppress_key_server_warning: true

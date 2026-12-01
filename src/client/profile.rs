@@ -4,16 +4,13 @@
 
 use std::fs::{self, File};
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::Path;
-use std::sync::OnceLock;
+use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 
 use super::CRATE_NAME;
 
 pub(crate) const DEFAULT: &str = "default";
-
-static SELECTED: OnceLock<String> = OnceLock::new();
 
 /// Clap value parser for `--profile`: the name becomes a directory and part
 /// of the keyring service name. Names never start with `@`, so they cannot
@@ -35,30 +32,46 @@ pub(crate) fn parse_name(name: &str) -> Result<String, String> {
     }
 }
 
-/// Select the profile for the rest of the process; call once, before
-/// anything touches the local state.
-pub(crate) fn select(name: String) {
-    SELECTED
-        .set(name)
-        .expect("profile must be selected only once");
+/// A profile: its name decides where its state and secrets live. Several
+/// can be open at once (`mn migrate` uses two).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Profile(String);
+
+impl Profile {
+    /// A profile by a name that passed `parse_name`.
+    pub(crate) fn new(name: impl Into<String>) -> Self {
+        Self(name.into())
+    }
+
+    pub(crate) fn name(&self) -> &str {
+        &self.0
+    }
+
+    /// The state directories of this profile.
+    fn dirs(&self) -> xdg::BaseDirectories {
+        xdg::BaseDirectories::with_profile(CRATE_NAME, &self.0)
+    }
+
+    /// A path in the state directory of this profile, creating its parent
+    /// directories.
+    pub(crate) fn state_file(&self, relative: impl AsRef<Path>) -> std::io::Result<PathBuf> {
+        self.dirs().place_state_file(relative)
+    }
+
+    /// The keyring service under which the secrets of this profile are
+    /// stored. The default profile keeps the name used before profiles
+    /// existed, so its secrets stay where they are.
+    pub(super) fn keyring_service(&self) -> String {
+        match self.name() {
+            DEFAULT => CRATE_NAME.to_owned(),
+            name => format!("{CRATE_NAME}/{name}"),
+        }
+    }
 }
 
-pub(crate) fn name() -> &'static str {
-    SELECTED.get().map_or(DEFAULT, String::as_str)
-}
-
-/// The state directories of the selected profile.
-pub(super) fn dirs() -> xdg::BaseDirectories {
-    xdg::BaseDirectories::with_profile(CRATE_NAME, name())
-}
-
-/// The keyring service under which the secrets of the selected profile are
-/// stored. The default profile keeps the name used before profiles existed,
-/// so its secrets stay where they are.
-pub(super) fn keyring_service() -> String {
-    match name() {
-        DEFAULT => CRATE_NAME.to_owned(),
-        name => format!("{CRATE_NAME}/{name}"),
+impl std::fmt::Display for Profile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
     }
 }
 

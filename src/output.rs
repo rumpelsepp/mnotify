@@ -24,7 +24,7 @@ pub(crate) fn print(json: bool, out: &impl Output) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn table() -> Table {
+pub(crate) fn table() -> Table {
     let mut table = Table::new();
     table
         .load_style(presets::NOTHING)
@@ -40,7 +40,7 @@ fn key_value_table<'a>(rows: impl IntoIterator<Item = (&'a str, String)>) -> Tab
     table
 }
 
-fn yes_no(value: bool) -> &'static str {
+pub(crate) fn yes_no(value: bool) -> &'static str {
     if value { "yes" } else { "no" }
 }
 

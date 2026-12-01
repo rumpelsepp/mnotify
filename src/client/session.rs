@@ -14,7 +14,7 @@ use rand::distr::{Alphanumeric, SampleString};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, error};
 
-use super::profile;
+use super::profile::Profile;
 
 /// A persisted Matrix session, from either authentication API. `OAuthSession`
 /// itself is not `Serialize`, so its two parts are stored separately.
@@ -61,7 +61,7 @@ impl From<StoredSession> for AuthSession {
 /// Write `data` to `path` atomically, readable by the owner only from the
 /// first byte on: a temp file created with mode 0600, then renamed over the
 /// target. Concurrent readers see either the old or the new content.
-fn write_private(path: &Path, data: &[u8]) -> io::Result<()> {
+pub(crate) fn write_private(path: &Path, data: &[u8]) -> io::Result<()> {
     let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
     let mut file = fs::OpenOptions::new()
         .write(true)
@@ -73,22 +73,16 @@ fn write_private(path: &Path, data: &[u8]) -> io::Result<()> {
     fs::rename(&tmp, path)
 }
 
-/// A path in the state directory of the selected profile, creating its
-/// parent directories.
-pub(super) fn state_file(relative: impl AsRef<Path>) -> io::Result<PathBuf> {
-    profile::dirs().place_state_file(relative)
+fn session_json_path(profile: &Profile, user_id: &UserId) -> io::Result<PathBuf> {
+    profile.state_file(Path::new(user_id.as_str()).join("session.json"))
 }
 
-fn session_json_path(user_id: &UserId) -> io::Result<PathBuf> {
-    state_file(Path::new(user_id.as_str()).join("session.json"))
+pub(crate) fn state_db_path(profile: &Profile, user_id: &UserId) -> io::Result<PathBuf> {
+    profile.state_file(Path::new(user_id.as_str()).join("store"))
 }
 
-pub(crate) fn state_db_path(user_id: &UserId) -> io::Result<PathBuf> {
-    state_file(Path::new(user_id.as_str()).join("store"))
-}
-
-pub(crate) fn meta_path() -> io::Result<PathBuf> {
-    state_file("meta.json")
+pub(crate) fn meta_path(profile: &Profile) -> io::Result<PathBuf> {
+    profile.state_file("meta.json")
 }
 
 /// Everything that has to survive between invocations and must stay secret: the
@@ -118,8 +112,8 @@ fn keyring_error(e: keyring::Error) -> anyhow::Error {
 /// An entry in the system keyring, if the keyring can actually be used: the
 /// store initialises (fails without a session bus, i.e. on most servers) and
 /// a lookup does not fail (fails without a running Secret Service).
-fn usable_keyring_entry(user_id: &UserId) -> keyring::Result<keyring::Entry> {
-    let entry = keyring::Entry::new(&profile::keyring_service(), user_id.as_str())?;
+fn usable_keyring_entry(profile: &Profile, user_id: &UserId) -> keyring::Result<keyring::Entry> {
+    let entry = keyring::Entry::new(&profile.keyring_service(), user_id.as_str())?;
     match entry.get_password() {
         Ok(_) | Err(keyring::Error::NoEntry) => Ok(entry),
         Err(e) => Err(e),
@@ -136,25 +130,24 @@ impl SessionStore {
     /// is always used, so the choice is stable across invocations. Before
     /// that, the system keyring is preferred and the file is the automatic
     /// fallback on machines without one.
-    fn for_user(user_id: &UserId) -> anyhow::Result<Self> {
-        let path = session_json_path(user_id)?;
+    fn for_user(profile: &Profile, user_id: &UserId) -> anyhow::Result<Self> {
+        let path = session_json_path(profile, user_id)?;
         if env::var_os("MN_NO_KEYRING").is_some() || path.try_exists()? {
             return Ok(Self::File(path));
         }
 
-        match usable_keyring_entry(user_id) {
+        match usable_keyring_entry(profile, user_id) {
             Ok(entry) => Ok(Self::Keyring(entry)),
             // A store without a session file means the secrets went into a
             // keyring that is not reachable now (e.g. logged in from the
             // desktop, running from cron). A fresh passphrase would make
             // the existing store unreadable, so stop here.
-            Err(e) if state_db_path(user_id)?.try_exists()? => {
-                Err(keyring_error(e).context(format!(
+            Err(e) if state_db_path(profile, user_id)?.try_exists()? => Err(keyring_error(e)
+                .context(format!(
                     "the secrets of {user_id} are in the system keyring, which is \
                      not reachable from here; run mn where the keyring is \
                      unlocked, or start over with `mn clean {user_id}` and log in again"
-                )))
-            }
+                ))),
             Err(e) => {
                 debug!("no usable system keyring ({e}), using {}", path.display());
                 Ok(Self::File(path))
@@ -211,8 +204,8 @@ impl SessionStore {
 
 /// The plain file holding the secrets of `user_id`, or `None` if they are in
 /// the system keyring.
-pub(crate) fn secrets_file(user_id: &UserId) -> anyhow::Result<Option<PathBuf>> {
-    Ok(match SessionStore::for_user(user_id)? {
+pub(crate) fn secrets_file(profile: &Profile, user_id: &UserId) -> anyhow::Result<Option<PathBuf>> {
+    Ok(match SessionStore::for_user(profile, user_id)? {
         SessionStore::File(path) => Some(path),
         SessionStore::Keyring(_) => None,
     })
@@ -220,16 +213,20 @@ pub(crate) fn secrets_file(user_id: &UserId) -> anyhow::Result<Option<PathBuf>> 
 
 /// Load the persisted blob for `user_id`, initialising it (with a fresh store
 /// passphrase, no session yet) if this is the first run.
-pub(super) fn load_or_init(user_id: &UserId) -> anyhow::Result<Persisted> {
-    SessionStore::for_user(user_id)?.read_or_init()
+pub(super) fn load_or_init(profile: &Profile, user_id: &UserId) -> anyhow::Result<Persisted> {
+    SessionStore::for_user(profile, user_id)?.read_or_init()
 }
 
 /// Overwrite the stored session with the client's current one, keeping the
 /// store passphrase. Used as matrix-sdk's save-session callback so a rotated
 /// access/refresh token is not lost when the process exits.
-pub(super) fn resave_session(user_id: &UserId, client: &MatrixClient) -> anyhow::Result<()> {
+pub(super) fn resave_session(
+    profile: &Profile,
+    user_id: &UserId,
+    client: &MatrixClient,
+) -> anyhow::Result<()> {
     let session = StoredSession::from_client(client).context("client has no session to save")?;
-    let store = SessionStore::for_user(user_id)?;
+    let store = SessionStore::for_user(profile, user_id)?;
     let mut persisted = store.read_or_init()?;
     persisted.session = Some(session);
     store.write(&persisted)
@@ -237,35 +234,35 @@ pub(super) fn resave_session(user_id: &UserId, client: &MatrixClient) -> anyhow:
 
 /// Read the stored token pair back (matrix-sdk's reload-session callback, used
 /// when another process refreshed the token first).
-pub(super) fn stored_tokens(user_id: &UserId) -> anyhow::Result<SessionTokens> {
-    SessionStore::for_user(user_id)?
+pub(super) fn stored_tokens(profile: &Profile, user_id: &UserId) -> anyhow::Result<SessionTokens> {
+    SessionStore::for_user(profile, user_id)?
         .read()?
         .and_then(|p| p.session)
         .map(|s| s.tokens())
         .context("no stored session tokens to reload")
 }
 
-fn remove_state_db(user_id: &UserId) -> anyhow::Result<()> {
-    fs::remove_dir_all(state_db_path(user_id)?)?;
+fn remove_state_db(profile: &Profile, user_id: &UserId) -> anyhow::Result<()> {
+    fs::remove_dir_all(state_db_path(profile, user_id)?)?;
     Ok(())
 }
 
-fn remove_meta() -> anyhow::Result<()> {
-    fs::remove_file(meta_path()?)?;
+fn remove_meta(profile: &Profile) -> anyhow::Result<()> {
+    fs::remove_file(meta_path(profile)?)?;
     Ok(())
 }
 
 /// Delete the session secrets, the state store and `meta.json` of `user_id`,
 /// logging (but not failing on) each individual error. Purely local: works
 /// offline and without a usable session.
-pub(crate) fn clean(user_id: &UserId) {
+pub(crate) fn clean(profile: &Profile, user_id: &UserId) {
     for (what, result) in [
         (
             "session",
-            SessionStore::for_user(user_id).and_then(|s| s.delete()),
+            SessionStore::for_user(profile, user_id).and_then(|s| s.delete()),
         ),
-        ("state store", remove_state_db(user_id)),
-        ("meta.json", remove_meta()),
+        ("state store", remove_state_db(profile, user_id)),
+        ("meta.json", remove_meta(profile)),
     ] {
         if let Err(e) = result {
             error!("delete {what}: {e:#}");
@@ -275,14 +272,14 @@ pub(crate) fn clean(user_id: &UserId) {
 
 impl super::Client {
     pub(super) fn persist_session(&self) -> anyhow::Result<()> {
-        resave_session(&self.user_id, &self.inner)
+        resave_session(&self.profile, &self.user_id, &self.inner)
     }
 
     pub(crate) async fn logout(&self) -> anyhow::Result<()> {
         // Dispatches to the legacy Matrix or the OAuth 2.0 logout, depending
         // on how we logged in (`matrix_auth()` alone fails for --qr sessions).
         self.inner.logout().await?;
-        clean(&self.user_id);
+        clean(&self.profile, &self.user_id);
         Ok(())
     }
 }
@@ -300,12 +297,12 @@ pub(crate) struct Meta {
 }
 
 impl Meta {
-    pub(crate) fn exists() -> io::Result<bool> {
-        meta_path()?.try_exists()
+    pub(crate) fn exists(profile: &Profile) -> io::Result<bool> {
+        meta_path(profile)?.try_exists()
     }
 
-    pub(crate) fn load() -> anyhow::Result<Self> {
-        let raw = fs::read_to_string(meta_path()?)?;
+    pub(crate) fn load(profile: &Profile) -> anyhow::Result<Self> {
+        let raw = fs::read_to_string(meta_path(profile)?)?;
         serde_json::from_str(&raw).map_err(|e| {
             // Most likely written by an older mn, which lacked some fields.
             let user = serde_json::from_str::<serde_json::Value>(&raw)
@@ -319,8 +316,11 @@ impl Meta {
         })
     }
 
-    pub(crate) fn dump(&self) -> anyhow::Result<()> {
-        fs::write(meta_path()?, format!("{}\n", serde_json::to_string(self)?))?;
+    pub(crate) fn dump(&self, profile: &Profile) -> anyhow::Result<()> {
+        fs::write(
+            meta_path(profile)?,
+            format!("{}\n", serde_json::to_string(self)?),
+        )?;
         Ok(())
     }
 }

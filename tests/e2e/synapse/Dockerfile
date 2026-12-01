@@ -3,10 +3,9 @@
 FROM docker.io/matrixdotorg/synapse:v1.166.0
 
 COPY overrides.yaml /overrides.yaml
+COPY gen_cert.py start.sh /
 
 ENV SYNAPSE_SERVER_NAME=localhost \
     SYNAPSE_REPORT_STATS=no
 
-# Generate a fresh config and signing key on every start, then run. Nothing
-# is mounted from the host, so the container leaves no files behind.
-ENTRYPOINT ["/bin/sh", "-c", "mkdir -p /data && /start.py generate && cat /overrides.yaml >> /data/homeserver.yaml && exec /start.py"]
+ENTRYPOINT ["/start.sh"]
