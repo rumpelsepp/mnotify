@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use age::secrecy::SecretString;
 use anyhow::{Context, bail};
 use matrix_sdk::ruma::events::room::MediaSource;
-use matrix_sdk::ruma::{MxcUri, OwnedRoomId, OwnedUserId, UserId};
+use matrix_sdk::ruma::{MxcUri, OwnedRoomId, OwnedUserId, RoomId, UserId};
 use matrix_sdk_crypto::olm::ExportedRoomKey;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -29,8 +29,9 @@ const FORMAT: &str = "mnotify-archive";
 const VERSION: u32 = 1;
 
 /// The content of an archive file: a tar with `archive.json` (this struct
-/// without the skipped fields) first, then `rooms/<room id>.json`,
-/// `room_keys.json` and `media/<server>/<media id>`.
+/// without the skipped fields, plus an index of the rooms, see `Header`)
+/// first, then `rooms/<room id>.json`, `room_keys.json` and
+/// `media/<server>/<media id>`.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Archive {
     /// Always `mnotify-archive`.
@@ -144,14 +145,9 @@ impl Archive {
             header.set_mtime(mtime);
             tar.append_data(&mut header, path, data)
         };
-        append(HEADER_FILE, &serde_json::to_vec_pretty(self)?)?;
+        append(HEADER_FILE, &serde_json::to_vec_pretty(&Header::new(self))?)?;
         for room in &self.rooms {
-            // Only for people looking into the tar; the room ID is in the file.
-            let name = room.room_id.as_str().replace('/', "_");
-            append(
-                &format!("{ROOMS_DIR}{name}.json"),
-                &serde_json::to_vec(room)?,
-            )?;
+            append(&room_file(&room.room_id), &serde_json::to_vec(room)?)?;
         }
         append(ROOM_KEYS_FILE, &serde_json::to_vec(&self.room_keys)?)?;
         for (uri, data) in &self.media {
@@ -226,6 +222,56 @@ impl Archive {
         }
         Ok(archive)
     }
+}
+
+/// `archive.json`: the archive's own fields and an index of its rooms with
+/// their names, for looking into an archive without reading every room. Only
+/// written; `mn import` reads the rooms themselves, so older archives
+/// without the index work as well.
+#[derive(Serialize)]
+struct Header<'a> {
+    #[serde(flatten)]
+    archive: &'a Archive,
+    rooms: Vec<IndexEntry<'a>>,
+}
+
+#[derive(Serialize)]
+struct IndexEntry<'a> {
+    room_id: &'a OwnedRoomId,
+    /// The name as the exporting account saw it (for a direct chat, the
+    /// other person).
+    display_name: &'a str,
+    name: Option<&'a str>,
+    is_direct: bool,
+    is_encrypted: bool,
+    events: usize,
+    /// The room in the tar.
+    file: String,
+}
+
+impl<'a> Header<'a> {
+    fn new(archive: &'a Archive) -> Self {
+        let rooms = archive
+            .rooms
+            .iter()
+            .map(|room| IndexEntry {
+                room_id: &room.room_id,
+                display_name: &room.display_name,
+                name: room.name.as_deref(),
+                is_direct: room.is_direct,
+                is_encrypted: room.is_encrypted,
+                events: room.events.len(),
+                file: room_file(&room.room_id),
+            })
+            .collect();
+        Self { archive, rooms }
+    }
+}
+
+/// The file of a room in the tar. Only for people looking into it; the room
+/// ID is in the file.
+fn room_file(room_id: &RoomId) -> String {
+    format!("{ROOMS_DIR}{}.json", room_id.as_str().replace('/', "_"))
 }
 
 /// A key export file for moving room keys in and out of the SDK, which
@@ -327,6 +373,13 @@ mod tests {
 
         let mut packed = Vec::new();
         archive.pack(&mut packed).unwrap();
+
+        let mut tar = tar::Archive::new(packed.as_slice());
+        let header: Value =
+            serde_json::from_reader(tar.entries().unwrap().next().unwrap().unwrap()).unwrap();
+        assert_eq!(header["rooms"][1]["display_name"], "!b/c");
+        assert_eq!(header["rooms"][1]["file"], "rooms/!b_c.json");
+        assert_eq!(header["rooms"][1]["events"], 1);
         let unpacked = Archive::unpack(packed.as_slice()).unwrap();
 
         assert_eq!(unpacked.user_id, archive.user_id);
