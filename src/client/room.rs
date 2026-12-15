@@ -20,8 +20,10 @@ use matrix_sdk::ruma::events::room::message::{
     AddMentions, ReplyWithinThread, RoomMessageEventContentWithoutRelation,
 };
 use matrix_sdk::ruma::events::{InitialStateEvent, Mentions};
+use matrix_sdk::ruma::matrix_uri::MatrixId;
 use matrix_sdk::ruma::{
-    EventId, OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, RoomOrAliasId, UInt,
+    EventId, MatrixToUri, MatrixUri, OwnedEventId, OwnedRoomId, OwnedRoomOrAliasId,
+    OwnedServerName, OwnedUserId, RoomId, RoomOrAliasId, UInt,
 };
 use matrix_sdk::{RoomMemberships, RoomState};
 use tracing::warn;
@@ -36,6 +38,48 @@ pub(crate) struct NewRoom {
     /// Anyone can join (`public_chat`) instead of invite only (`private_chat`).
     pub(crate) public: bool,
     pub(crate) encrypted: bool,
+}
+
+/// A room as given on the command line: its ID, an alias, or a link to it or
+/// one of its events (`https://matrix.to/#/…` or `matrix:…`), as clients copy
+/// them. A link's `via` servers help to join a room by ID that our
+/// homeserver does not know yet.
+#[derive(Debug, Clone)]
+pub(crate) struct RoomLink {
+    pub(crate) room: OwnedRoomOrAliasId,
+    pub(crate) via: Vec<OwnedServerName>,
+}
+
+/// Clap value parser for a room with the servers to join it through.
+pub(crate) fn parse_room_link(s: &str) -> Result<RoomLink, String> {
+    let (id, via) = if s.starts_with("https://matrix.to/") {
+        let uri = MatrixToUri::parse(s).map_err(|e| e.to_string())?;
+        (uri.id().clone(), uri.via().to_vec())
+    } else if s.starts_with("matrix:") {
+        let uri = MatrixUri::parse(s).map_err(|e| e.to_string())?;
+        (uri.id().clone(), uri.via().to_vec())
+    } else {
+        let room = OwnedRoomOrAliasId::try_from(s).map_err(|e| e.to_string())?;
+        return Ok(RoomLink { room, via: vec![] });
+    };
+    let room = match id {
+        MatrixId::Room(id) => id.into(),
+        MatrixId::RoomAlias(alias) => alias.into(),
+        MatrixId::Event(room, _) => room,
+        _ => return Err("not a link to a room or one of its events".to_owned()),
+    };
+    Ok(RoomLink { room, via })
+}
+
+/// Clap value parser for a room ID or alias, also given as a link.
+pub(crate) fn parse_room(s: &str) -> Result<OwnedRoomOrAliasId, String> {
+    parse_room_link(s).map(|link| link.room)
+}
+
+/// Clap value parser for a room ID, also given as a link.
+pub(crate) fn parse_room_id(s: &str) -> Result<OwnedRoomId, String> {
+    let room = parse_room(s)?;
+    OwnedRoomId::try_from(room).map_err(|alias| format!("{alias} is an alias, not a room ID"))
 }
 
 /// Which flavour of `m.room.message` to send.
@@ -172,9 +216,13 @@ impl super::Client {
         Ok(self.inner.create_room(request).await?)
     }
 
-    /// Join a room by ID or alias; this also accepts a pending invite.
-    pub(crate) async fn join(&self, room: &RoomOrAliasId) -> anyhow::Result<Room> {
-        Ok(self.inner.join_room_by_id_or_alias(room, &[]).await?)
+    /// Join a room by ID or alias, through `via` if our homeserver does not
+    /// know it yet; this also accepts a pending invite.
+    pub(crate) async fn join(&self, link: &RoomLink) -> anyhow::Result<Room> {
+        Ok(self
+            .inner
+            .join_room_by_id_or_alias(&link.room, &link.via)
+            .await?)
     }
 
     pub(crate) async fn send_text(
@@ -412,7 +460,54 @@ mod tests {
     use image::{DynamicImage, ImageFormat};
     use matrix_sdk::attachment::AttachmentInfo;
 
-    use super::{THUMBNAIL_SIZE, image_attachment_config};
+    use super::{
+        THUMBNAIL_SIZE, image_attachment_config, parse_room, parse_room_id, parse_room_link,
+    };
+
+    #[test]
+    fn room_ids_and_aliases_pass_through() {
+        assert_eq!(parse_room("!abc:example.org").unwrap(), "!abc:example.org");
+        assert_eq!(parse_room("#ops:example.org").unwrap(), "#ops:example.org");
+        assert!(parse_room("ops").is_err());
+    }
+
+    #[test]
+    fn matrix_to_links_name_their_room() {
+        let link =
+            parse_room_link("https://matrix.to/#/!abc:example.org?via=example.org&via=other.org")
+                .unwrap();
+        assert_eq!(link.room, "!abc:example.org");
+        assert_eq!(link.via, ["example.org", "other.org"]);
+        assert_eq!(
+            parse_room("https://matrix.to/#/%23ops:example.org").unwrap(),
+            "#ops:example.org"
+        );
+        assert_eq!(
+            parse_room("https://matrix.to/#/!abc:example.org/$event?via=example.org").unwrap(),
+            "!abc:example.org"
+        );
+        assert!(parse_room("https://matrix.to/#/@bot:example.org").is_err());
+    }
+
+    #[test]
+    fn matrix_uris_name_their_room() {
+        let link = parse_room_link("matrix:roomid/abc:example.org?via=example.org").unwrap();
+        assert_eq!(link.room, "!abc:example.org");
+        assert_eq!(link.via, ["example.org"]);
+        assert_eq!(
+            parse_room("matrix:r/ops:example.org").unwrap(),
+            "#ops:example.org"
+        );
+    }
+
+    #[test]
+    fn room_id_parser_rejects_aliases() {
+        assert_eq!(
+            parse_room_id("https://matrix.to/#/!abc:example.org").unwrap(),
+            "!abc:example.org"
+        );
+        assert!(parse_room_id("#ops:example.org").is_err());
+    }
 
     fn png(image: DynamicImage) -> Vec<u8> {
         let mut buf = Cursor::new(Vec::new());

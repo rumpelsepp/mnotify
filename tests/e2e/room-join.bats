@@ -38,6 +38,19 @@ setup() {
     assert_output "$room"
 }
 
+@test "a matrix.to link works wherever a room is expected" {
+    room=$(mn_on a1 room create --invite "$bob")
+    link=$(mn_on a1 --json room info --room "$room" | jq -r .matrix_to_uri)
+
+    run --separate-stderr mn_on b1 room join "$link"
+    assert_success
+    assert_output "$room"
+
+    run --separate-stderr mn_on b1 --json room info --room "$link"
+    assert_success
+    assert_equal "$(jq -r .room_id <<<"$output")" "$room"
+}
+
 @test "joining twice is fine" {
     room=$(mn_on a1 room create --invite "$bob")
     mn_on b1 room join "$room"

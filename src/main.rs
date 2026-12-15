@@ -23,6 +23,7 @@ mod terminal;
 use crate::client::lock::AccountLock;
 use crate::client::profile::{self, Profile};
 use crate::client::recovery::NOT_CROSS_SIGNED;
+use crate::client::room::{self as rooms, RoomLink};
 use crate::client::sync::Scope;
 use crate::client::{Addressing, Client, NewRoom, Relation, TextKind, session};
 use crate::output::{Events, Record, Rooms};
@@ -66,8 +67,9 @@ struct Cli {
 /// The room a command acts on.
 #[derive(Args, Debug)]
 struct RoomArg {
-    /// Room ID (!abc:example.org) or alias (#ops:example.org)
-    #[arg(short, long, env = "MN_ROOM")]
+    /// Room ID (!abc:example.org), alias (#ops:example.org) or a
+    /// matrix.to link to it
+    #[arg(short, long, env = "MN_ROOM", value_parser = rooms::parse_room)]
     room: OwnedRoomOrAliasId,
 }
 
@@ -129,7 +131,7 @@ enum Command {
         file: PathBuf,
 
         /// Only this room (repeatable); all joined rooms if omitted
-        #[arg(short, long, value_name = "ROOM")]
+        #[arg(short, long, value_name = "ROOM", value_parser = rooms::parse_room)]
         room: Vec<OwnedRoomOrAliasId>,
 
         /// Only the latest N events per room, e.g. to try it out
@@ -157,12 +159,12 @@ enum Command {
         file: PathBuf,
 
         /// Only this room of the archive, by its room ID (repeatable)
-        #[arg(short, long, value_name = "ROOM_ID")]
+        #[arg(short, long, value_name = "ROOM_ID", value_parser = rooms::parse_room_id)]
         room: Vec<OwnedRoomId>,
 
         /// Post into this room instead of creating one; needs exactly one
         /// archived room
-        #[arg(long, value_name = "ROOM")]
+        #[arg(long, value_name = "ROOM", value_parser = rooms::parse_room)]
         into: Option<OwnedRoomOrAliasId>,
 
         /// Only the latest N messages per room, e.g. to try it out
@@ -250,8 +252,8 @@ enum Command {
     },
     /// Sync forever and print incoming timeline events as JSON lines
     Sync {
-        /// Only print events of this room (ID or alias)
-        #[arg(short, long)]
+        /// Only print events of this room (ID, alias or matrix.to link)
+        #[arg(short, long, value_parser = rooms::parse_room)]
         room: Option<OwnedRoomOrAliasId>,
 
         /// Mark all received messages as read
@@ -286,8 +288,10 @@ enum Command {
 enum RoomAction {
     /// Join a room or accept an invite
     Join {
-        /// Room ID (!abc:example.org) or alias (#ops:example.org)
-        room: OwnedRoomOrAliasId,
+        /// Room ID (!abc:example.org), alias (#ops:example.org) or a
+        /// matrix.to link to it, whose servers (via) are used to join
+        #[arg(value_parser = rooms::parse_room_link)]
+        room: RoomLink,
     },
     /// List the rooms you are in, with details
     List,

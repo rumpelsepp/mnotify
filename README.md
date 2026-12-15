@@ -63,7 +63,8 @@ There is deliberately no command-line option for it: it would end up in `ps`
 and the shell history.
 
 **3. Invite the bot** to your room in Element, then accept the invite on the
-server. Aliases and room IDs both work everywhere:
+server. Aliases, room IDs and links to the room (`https://matrix.to/#/…`,
+`matrix:…`, as clients copy them) all work everywhere:
 
 ```
 $ mn room join '#ops:example.org'
