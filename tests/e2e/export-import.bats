@@ -132,6 +132,31 @@ new_messages() {
     assert_equal "$(contents | jq length)" 6
 }
 
+@test "a room picked by name goes into the room of that name, after asking" {
+    run --separate-stderr export_archive --no-media --no-keys
+    assert_success
+    name=$(jq -r '.rooms[0].name' <<<"$output")
+    target=$(mn_on n1 room create --name "$name")
+
+    # Not without a terminal to ask on.
+    import_archive "$name"
+    assert_failure
+    assert_stderr --partial "pass --yes"
+
+    import_archive "$name" --yes --limit 2
+    assert_success
+    assert_equal "$(jq -r '.rooms[0].room_id' <<<"$output")" "$room"
+    assert_equal "$(jq -r '.rooms[0].target_room_id' <<<"$output")" "$target"
+    assert_regex "$stderr" "from the archive: .* \($room\)"
+    assert_regex "$stderr" "into: .* \($target\)"
+    new_messages "$target"
+    assert_equal "$(contents | jq length)" 2
+
+    import_archive "no such room" --yes
+    assert_failure
+    assert_stderr --partial "no room named"
+}
+
 @test "an encrypted room is not imported into an unencrypted one" {
     export_archive >/dev/null
     plain=$(mn_on n1 room create --unencrypted)

@@ -280,6 +280,15 @@ undecryptable messages are left out. The room keys go into the account and its
 key backup (`--no-keys` skips them): with them, the new account can read the
 old rooms if it joins them.
 
+To move a single room, name it: `mn import <file> "Bob"` finds the archived
+room of that name (for a direct chat, the other person; a part of the name
+does too if it is unique; if several rooms have the name, give the room ID)
+and the room to import it into: `--into` if given, else the one of an
+earlier run, else your room of the same name, else a new one. It shows both
+with their latest messages and asks before it imports (`--yes` does not
+ask).
+`archive.json` in the archive lists its rooms with their names.
+
 `--room <ROOM_ID>` (repeatable) imports only some rooms of the archive,
 `--into <ROOM>` posts one of them into an existing room, `--limit N` only the
 latest N messages per room, `--dry-run` changes nothing. The import is
@@ -307,7 +316,7 @@ a while; on your own server, an admin can lift the limit for the account
 | `mn redact` | Delete an event |
 | `mn typing` | Show / hide the typing indicator |
 | `mn verify`, `mn recovery` | Device verification and key backup |
-| `mn export [<file>]`, `mn import <file>` | Rooms with history, files and room keys into an encrypted archive / its messages into new rooms, see [Export and import](#export-and-import) |
+| `mn export [<file>]`, `mn import <file> [<name>]` | Rooms with history, files and room keys into an encrypted archive / its messages into new rooms, see [Export and import](#export-and-import) |
 | `mn whoami`, `mn homeserver` | Account and server info |
 | `mn clean <user>` | Delete local state without contacting the server |
 

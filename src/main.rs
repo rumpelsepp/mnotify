@@ -159,6 +159,12 @@ enum Command {
         /// The archive written by `mn export`
         file: PathBuf,
 
+        /// Only the archived room of this name (e.g. the other person of a
+        /// direct chat), into your room of the same name or a new one; shows
+        /// both and asks first
+        #[arg(value_name = "NAME", conflicts_with = "room")]
+        name: Option<String>,
+
         /// Only this room of the archive, by its room ID (repeatable)
         #[arg(short, long, value_name = "ROOM_ID", value_parser = rooms::parse_room_id)]
         room: Vec<OwnedRoomId>,
@@ -184,6 +190,10 @@ enum Command {
         /// Only show what would be imported
         #[arg(short = 'n', long)]
         dry_run: bool,
+
+        /// Do not ask before importing a room picked by NAME
+        #[arg(short, long, requires = "name")]
+        yes: bool,
     },
     /// Dump the latest messages of a room
     Messages {
@@ -678,19 +688,35 @@ async fn run(
         }
         Command::Import {
             file,
+            name,
             room,
             into,
             limit,
             no_keys,
             restart,
             dry_run,
+            yes,
         } => {
+            let ask = name.is_some() && !yes && !dry_run;
+            if ask && !std::io::stdin().is_terminal() {
+                bail!("cannot ask whether to import without a terminal; pass --yes");
+            }
             let passphrase = terminal::read_passphrase(false)?;
             let archive = archive::Archive::read(&file, &passphrase)?;
-            let into = match into {
+            let mut into = match into {
                 Some(room) => Some(client.joined_room(&room).await?),
                 None => None,
             };
+            let mut room = room;
+            if let Some(name) = name {
+                let pick = archive::import::pick(client, &archive, &name, into, restart).await?;
+                eprint!("{}", pick.summary);
+                if ask && !tokio::task::spawn_blocking(|| terminal::confirm("import?")).await?? {
+                    bail!("not imported");
+                }
+                room = vec![pick.room_id];
+                into = pick.target;
+            }
             let opts = archive::import::Options {
                 rooms: room,
                 into,

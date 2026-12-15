@@ -118,6 +118,216 @@ impl Output for Report {
     }
 }
 
+/// An archived room picked by its name (`mn import <file> <name>`) and the
+/// room of this account it goes into.
+pub(crate) struct Pick {
+    pub(crate) room_id: OwnedRoomId,
+    /// None: a new room.
+    pub(crate) target: Option<Room>,
+    /// Both rooms with their latest messages, for the user to check.
+    pub(crate) summary: String,
+}
+
+/// Messages shown per room in `Pick::summary`.
+const SAMPLES: usize = 2;
+
+/// Find the archived room named `name` (or with that room ID) and, unless
+/// `into` is given, the room of this account to import it into: the one of
+/// an earlier import (unless `restart`), else the joined room of that name,
+/// else a new one.
+pub(crate) async fn pick(
+    client: &Client,
+    archive: &Archive,
+    name: &str,
+    into: Option<Room>,
+    restart: bool,
+) -> anyhow::Result<Pick> {
+    anyhow::ensure!(!name.trim().is_empty(), "the room name is empty");
+    let archived: Vec<(&ArchivedRoom, Vec<String>)> = archive
+        .rooms
+        .iter()
+        .map(|r| {
+            let names = [
+                Some(r.display_name.clone()),
+                r.name.clone(),
+                Some(r.room_id.to_string()),
+            ];
+            (r, names.into_iter().flatten().collect())
+        })
+        .collect();
+    let room = match matching(&archived, name).as_slice() {
+        [room] => **room,
+        [] => bail!(
+            "no room named {name:?} in the archive; it has: {}",
+            listing(
+                archive
+                    .rooms
+                    .iter()
+                    .map(|r| (r.display_name.clone(), &*r.room_id))
+            )
+        ),
+        many => bail!(
+            "{} rooms in the archive are named like {name:?}: {}; give the room ID instead of \
+             the name",
+            many.len(),
+            listing(many.iter().map(|r| (r.display_name.clone(), &*r.room_id)))
+        ),
+    };
+
+    let earlier = if restart {
+        None
+    } else {
+        Progress::load(client, &room.room_id)?.target
+    };
+    let mut note = "";
+    let target = match (into, earlier) {
+        (Some(into), Some(earlier)) if into.room_id() != earlier => {
+            bail!("already imported into {earlier}; pass --restart to start over in another room")
+        }
+        (Some(into), _) => Some(into),
+        (None, Some(earlier)) => {
+            note = " (where an earlier run imported it)";
+            Some(
+                client
+                    .get_room(&earlier)
+                    .filter(|r| r.state() == RoomState::Joined)
+                    .with_context(|| {
+                        format!(
+                            "not in {earlier}, the room of an earlier import; pass --restart to \
+                             start over"
+                        )
+                    })?,
+            )
+        }
+        (None, None) => {
+            let mut joined = Vec::new();
+            for r in client.joined_rooms() {
+                // The archived room itself, when importing into the same account.
+                if r.room_id() == room.room_id {
+                    continue;
+                }
+                let names = [Some(r.display_name().await?.to_string()), r.name()]
+                    .into_iter()
+                    .flatten()
+                    .collect();
+                joined.push((r, names));
+            }
+            match matching(&joined, name).as_slice() {
+                [] => None,
+                [target] => Some((*target).clone()),
+                many => {
+                    let mut rooms = Vec::new();
+                    for r in many {
+                        rooms.push((r.display_name().await?.to_string(), r.room_id()));
+                    }
+                    bail!(
+                        "{} of your rooms are named like {name:?}: {}; pick one with --into",
+                        many.len(),
+                        listing(rooms.into_iter())
+                    )
+                }
+            }
+        }
+    };
+    // Checked by the import, too, but better before asking.
+    if let Some(target) = &target
+        && room.is_encrypted
+        && !target.latest_encryption_state().await?.is_encrypted()
+    {
+        bail!(
+            "{} is not encrypted, but the archived room was; pick an encrypted one with --into",
+            target.room_id()
+        );
+    }
+
+    let mut summary = format!(
+        "from the archive: {} ({}), {} events\n",
+        room.display_name,
+        room.room_id,
+        room.events.len()
+    );
+    for event in samples(&room.events) {
+        let raw = serde_json::value::to_raw_value(event)?;
+        summary.push_str(&format!("    {}\n", output::event_line(&raw, false)));
+    }
+    match &target {
+        None => summary.push_str(&format!("into a new room: {}\n", room.display_name)),
+        Some(target) => {
+            summary.push_str(&format!(
+                "into: {} ({}){note}\n",
+                target.display_name().await?,
+                target.room_id()
+            ));
+            let events: Vec<Value> = client
+                .messages(target, 20)
+                .await?
+                .iter()
+                .filter_map(|e| serde_json::from_str(e.raw().json().get()).ok())
+                .collect();
+            let samples = samples(&events);
+            if samples.is_empty() {
+                summary.push_str("    (no recent messages)\n");
+            }
+            for event in samples {
+                let raw = serde_json::value::to_raw_value(event)?;
+                summary.push_str(&format!("    {}\n", output::event_line(&raw, false)));
+            }
+        }
+    }
+    Ok(Pick {
+        room_id: room.room_id.clone(),
+        target,
+        summary,
+    })
+}
+
+/// The latest `SAMPLES` messages of `events` (oldest first), without edits
+/// and deleted ones.
+fn samples(events: &[Value]) -> Vec<&Value> {
+    let mut samples: Vec<&Value> = events
+        .iter()
+        .rev()
+        .filter(|e| {
+            e["type"] == "m.room.message"
+                && e["content"]["body"].is_string()
+                && e["content"]["m.relates_to"]["rel_type"] != "m.replace"
+        })
+        .take(SAMPLES)
+        .collect();
+    samples.reverse();
+    samples
+}
+
+/// The items one of whose names is `name`, ignoring case; if there are
+/// none, those with a name containing it.
+fn matching<'a, T>(items: &'a [(T, Vec<String>)], name: &str) -> Vec<&'a T> {
+    let name = name.to_lowercase();
+    let names = |item: &(T, Vec<String>)| -> Vec<String> {
+        item.1.iter().map(|n| n.to_lowercase()).collect()
+    };
+    let exact: Vec<&T> = items
+        .iter()
+        .filter(|item| names(item).contains(&name))
+        .map(|(t, _)| t)
+        .collect();
+    if !exact.is_empty() {
+        return exact;
+    }
+    items
+        .iter()
+        .filter(|item| names(item).iter().any(|n| n.contains(&name)))
+        .map(|(t, _)| t)
+        .collect()
+}
+
+/// `name (room ID), …` for an error message.
+fn listing<'a>(rooms: impl Iterator<Item = (String, &'a RoomId)>) -> String {
+    rooms
+        .map(|(name, id)| format!("{name} ({id})"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 pub(crate) async fn import(
     client: &Client,
     mut archive: Archive,
@@ -700,7 +910,7 @@ mod tests {
     use matrix_sdk::ruma::owned_room_id;
     use serde_json::{Value, json};
 
-    use super::{ArchivedRoom, plan, remap};
+    use super::{ArchivedRoom, matching, plan, remap};
 
     fn room(events: Vec<Value>) -> ArchivedRoom {
         ArchivedRoom {
@@ -734,6 +944,36 @@ mod tests {
             "m.room.message",
             json!({"msgtype": "m.text", "body": body}),
         )
+    }
+
+    #[test]
+    fn samples_skip_edits_and_deleted_messages() {
+        let message = |body: &str| json!({"type": "m.room.message", "content": {"body": body}});
+        let events = vec![
+            message("one"),
+            message("two"),
+            json!({"type": "m.room.message", "content": {"body": "* two",
+                "m.relates_to": {"rel_type": "m.replace", "event_id": "$x"}}}),
+            json!({"type": "m.room.message", "content": {}}),
+            json!({"type": "m.reaction", "content": {}}),
+        ];
+        assert_eq!(super::samples(&events), [&events[0], &events[1]]);
+    }
+
+    #[test]
+    fn matching_prefers_whole_names() {
+        let items = vec![
+            ("a", vec!["Stefan Tatschner".to_owned()]),
+            (
+                "b",
+                vec!["Stefan Tatschner (work)".to_owned(), "Work".to_owned()],
+            ),
+            ("c", vec!["Ops".to_owned()]),
+        ];
+        assert_eq!(matching(&items, "stefan tatschner"), [&"a"]);
+        assert_eq!(matching(&items, "Stefan"), [&"a", &"b"]);
+        assert_eq!(matching(&items, "work"), [&"b"]);
+        assert!(matching(&items, "Bob").is_empty());
     }
 
     #[test]
