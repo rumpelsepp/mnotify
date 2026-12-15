@@ -15,7 +15,7 @@ use std::time::Duration;
 use futures::StreamExt;
 use matrix_sdk::RoomState;
 use matrix_sdk::config::SyncSettings;
-use matrix_sdk::ruma::api::client::sync::sync_events::v5 as http;
+use matrix_sdk::ruma::api::client::sync::sync_events::msc4186 as http;
 use matrix_sdk::ruma::events::StateEventType;
 use matrix_sdk::ruma::{RoomId, assign};
 use matrix_sdk::sliding_sync::{
@@ -98,7 +98,7 @@ impl super::Client {
             .available_sliding_sync_versions()
             .await
             .iter()
-            .any(|v| matches!(v, Version::Native));
+            .any(|v| matches!(v, Version::Unstable | Version::Stable));
         debug!(native, "sliding sync support");
         native
     }
@@ -110,12 +110,12 @@ impl super::Client {
         Ok(self
             .inner
             .sliding_sync(id)?
-            .version(Version::Native)
+            .version(Version::Unstable)
             .with_e2ee_extension(assign!(http::request::E2EE::default(), {
-                enabled: Some(true),
+                enabled: true,
             }))
             .with_to_device_extension(assign!(http::request::ToDevice::default(), {
-                enabled: Some(true),
+                enabled: true,
             }))
             .with_account_data_extension(assign!(http::request::AccountData::default(), {
                 enabled: Some(true),

@@ -324,7 +324,7 @@ show an inline preview.
 $ cargo build --release
 ```
 
-Requires Rust 1.93 or newer (Rust edition 2024, matrix-sdk 0.18). Use a release
+Requires Rust 1.96 or newer (Rust edition 2024, matrix-sdk 0.20). Use a release
 build: a debug build is large (see
 [#18](https://github.com/rumpelsepp/mnotify/issues/18)) and takes seconds to
 open the encrypted store on every invocation. TLS is always

@@ -3,7 +3,7 @@ name = "mnotify"
 version = "0.3.0"
 description = "Send and receive Matrix messages from scripts and headless servers"
 edition = "2024"
-rust-version = "1.93"
+rust-version = "1.96"
 keywords = ["matrix", "chat", "messaging", "cli"]
 readme = "README.md"
 repository = "https://github.com/rumpelsepp/mnotify"
@@ -18,13 +18,13 @@ clap = { version = "4.2.7", features = ["derive", "cargo", "env"] }
 clap-verbosity-flag = { version = "3.0.4", default-features = false, features = ["tracing"] }
 futures = "0.3.26"
 # Only for the MSC4153 trust settings, which matrix-sdk does not re-export.
-matrix-sdk-crypto = "0.19.1"
+matrix-sdk-crypto = "0.20.0"
 jiff = "1.0.3"
 image = { version = "0.25.10", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 keyring = "4.2.0"
 mime = "0.3.17"
 mime_guess = "2.0.5"
-qrcode = { version = "0.14.1", default-features = false }
+qrcode = { version = "0.15.0", default-features = false, features = ["std"] }
 rand = "0.10.3"
 cli-prompts = "0.1.1"
 comfy-table = "8.0.1"
@@ -46,7 +46,7 @@ zstd = "0.14"
 tar = { version = "0.4", default-features = false }
 
 [dependencies.matrix-sdk]
-version = "0.19.1"
+version = "0.20.0"
 features = ["anyhow", "markdown", "socks", "bundled-sqlite", "qrcode", "sso-login"]
 
 [dev-dependencies]
