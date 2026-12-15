@@ -247,7 +247,8 @@ instead.
 account can see it), the files in it (and the avatar of group rooms) and the
 room keys into one file, encrypted with a passphrase via
 [age](https://age-encryption.org). `mn import` posts the messages of such an
-archive as yourself into rooms, e.g. after moving to a new account on another homeserver:
+archive as yourself into rooms, e.g. after moving to a new account on another
+homeserver:
 
 ```
 $ mn -p old recovery recover                     # so the room keys come from the key backup
@@ -264,10 +265,13 @@ The archive is a tar of JSON files (one per room) and the media, and can be
 unpacked without `mn`: `age -d mn-export-….tar.zst.age | zstd -d | tar x`.
 It holds the decrypted messages and the room keys, so keep it as safe as the
 account. Messages the account cannot decrypt stay encrypted in it; the report
-counts them. `--room` (repeatable) exports only some rooms, `--limit N` only
-the latest N events per room, `--no-media` leaves out the files, `--no-keys`
-the room keys. The files are held in memory until the archive is written;
-with a lot of large files, export without them.
+counts them. A room that was upgraded to a new room version takes the history
+of the rooms it replaced along, as far as the account knows them; those are
+not exported on their own then. `--room` (repeatable) exports only some
+rooms, `--limit N` only the latest N events per room (with its earlier
+rooms), `--no-media` leaves out the files, `--no-keys` the room keys. The
+files are held in memory until the archive is written; with a lot of large
+files, export without them.
 
 `mn import` creates a room per archived room (same name, topic and
 encryption, and the avatar of a group room), with only you in it; invite

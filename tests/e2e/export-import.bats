@@ -182,6 +182,33 @@ new_messages() {
     assert_equal "$(jq -r .info.mimetype <<<"$state")" image/png
 }
 
+@test "an upgraded room takes the history of the room it replaced along" {
+    old=$room
+    room=$(client_api "$(token_of a1)" "/rooms/$(jq -rn --arg r "$old" '$r|@uri')/upgrade" \
+        --request POST --data '{"new_version": "10"}' | jq -r .replacement_room)
+    assert_regex "$room" '^!'
+    mn_on a1 send --room "$room" "after the upgrade" >/dev/null
+
+    run --separate-stderr export_archive --no-media
+    assert_success
+    # The old room is not exported on its own, but as part of the new one.
+    assert_equal "$(jq -r '.rooms | length' <<<"$output")" 1
+    assert_equal "$(jq -r '.rooms[0].room_id' <<<"$output")" "$room"
+    assert_equal "$(jq -r '.rooms[0].predecessors[0]' <<<"$output")" "$old"
+    assert_equal "$(jq -r '.rooms[0].undecryptable' <<<"$output")" 0
+
+    import_archive
+    assert_success
+    assert_equal "$(jq -r '.rooms[0].posted' <<<"$output")" 6
+    new_messages "$(jq -r '.rooms[0].target_room_id' <<<"$output")"
+    bodies=$(contents | jq -r '.[].body')
+    assert_regex "$(sed -n 1p <<<"$bodies")" "\] bob-[^:]*: one$"
+    assert_regex "$(sed -n 6p <<<"$bodies")" "\] alice-[^:]*: after the upgrade$"
+    # Each message names the room it really comes from.
+    assert_equal "$(contents | jq -r '.[0]["org.mnotify.import"].room_id')" "$old"
+    assert_equal "$(contents | jq -r '.[5]["org.mnotify.import"].room_id')" "$room"
+}
+
 @test "an encrypted room is not imported into an unencrypted one" {
     export_archive >/dev/null
     plain=$(mn_on n1 room create --unencrypted)

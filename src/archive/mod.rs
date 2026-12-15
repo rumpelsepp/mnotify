@@ -87,6 +87,10 @@ pub(crate) struct ArchivedRoom {
     /// file is in `media` unless exported without files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) avatar: Option<Value>,
+    /// The rooms this one was upgraded from, newest first; `events` starts
+    /// with their history.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) predecessors: Vec<OwnedRoomId>,
     /// Whether `events` goes back as far as the account could see, i.e. no
     /// `--limit` cut it short.
     pub(crate) complete: bool,
@@ -249,6 +253,9 @@ struct IndexEntry<'a> {
     is_direct: bool,
     is_encrypted: bool,
     events: usize,
+    /// The rooms it was upgraded from, newest first; their history is in it.
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    predecessors: &'a [OwnedRoomId],
     /// The room in the tar.
     file: String,
 }
@@ -265,6 +272,7 @@ impl<'a> Header<'a> {
                 is_direct: room.is_direct,
                 is_encrypted: room.is_encrypted,
                 events: room.events.len(),
+                predecessors: &room.predecessors,
                 file: room_file(&room.room_id),
             })
             .collect();
@@ -368,6 +376,7 @@ mod tests {
                 is_encrypted: true,
                 members: BTreeMap::new(),
                 avatar: None,
+                predecessors: Vec::new(),
                 complete: true,
                 events: vec![serde_json::json!({"type": "m.room.message"})],
             });

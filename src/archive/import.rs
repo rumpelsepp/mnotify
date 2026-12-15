@@ -148,12 +148,16 @@ pub(crate) async fn pick(
         .rooms
         .iter()
         .map(|r| {
-            let names = [
-                Some(r.display_name.clone()),
-                r.name.clone(),
-                Some(r.room_id.to_string()),
-            ];
-            (r, names.into_iter().flatten().collect())
+            let names = [Some(r.display_name.clone()), r.name.clone()]
+                .into_iter()
+                .flatten()
+                .chain(
+                    std::iter::once(&r.room_id)
+                        .chain(&r.predecessors)
+                        .map(ToString::to_string),
+                )
+                .collect();
+            (r, names)
         })
         .collect();
     let room = match matching(&archived, name).as_slice() {
@@ -354,7 +358,7 @@ pub(crate) async fn import(
                 archive
                     .rooms
                     .iter()
-                    .find(|r| r.room_id == *id)
+                    .find(|r| r.room_id == *id || r.predecessors.contains(id))
                     .with_context(|| format!("{id} is not in the archive"))
             })
             .collect::<anyhow::Result<_>>()?
@@ -367,7 +371,11 @@ pub(crate) async fn import(
     }
 
     let room_keys = if opts.keys && !opts.dry_run {
-        let ids: HashSet<&RoomId> = rooms.iter().map(|r| &*r.room_id).collect();
+        let ids: HashSet<&RoomId> = rooms
+            .iter()
+            .flat_map(|r| std::iter::once(&r.room_id).chain(&r.predecessors))
+            .map(|id| &**id)
+            .collect();
         Some(
             import_keys(client, room_keys, &ids)
                 .await
@@ -557,7 +565,7 @@ async fn post(
     extra.insert(
         ORIGIN_KEY.into(),
         json!({
-            "room_id": room.room_id,
+            "room_id": message.room_id.as_deref().unwrap_or(room.room_id.as_str()),
             "event_id": message.source_id,
             "sender": message.sender,
             "origin_server_ts": message.origin_server_ts,
@@ -648,6 +656,9 @@ async fn import_keys(
 struct Message {
     /// Its event ID in the archive.
     source_id: String,
+    /// Its room, if not the archived room itself but one it was upgraded
+    /// from; events from `/messages` carry it.
+    room_id: Option<String>,
     sender: String,
     origin_server_ts: Option<i64>,
     /// What to post: latest edit applied, sender and time in front, no
@@ -742,6 +753,7 @@ fn plan(room: &ArchivedRoom, tz: &TimeZone) -> Plan {
 
         plan.messages.push(Message {
             source_id: source_id.to_owned(),
+            room_id: event["room_id"].as_str().map(ToOwned::to_owned),
             sender: sender.to_owned(),
             origin_server_ts: ts,
             content: new,
@@ -966,6 +978,7 @@ mod tests {
             is_encrypted: true,
             members: BTreeMap::from([("@bob:example.org".to_owned(), Some("Bob".to_owned()))]),
             avatar: None,
+            predecessors: Vec::new(),
             complete: true,
             events,
         }
