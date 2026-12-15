@@ -249,13 +249,14 @@ import` posts the messages of such an archive as yourself into rooms, e.g.
 after moving to a new account on another homeserver:
 
 ```
-$ mn -p old recovery recover                 # so the room keys come from the key backup
-$ mn -p old export alice.json.age            # asks for a passphrase (or reads it from stdin)
-$ mn -p new import alice.json.age --dry-run  # what would be imported where
-$ mn -p new import alice.json.age
+$ mn -p old recovery recover                     # so the room keys come from the key backup
+$ mn -p old export alice.tar.zst.age            # asks for a passphrase (or reads it from stdin)
+$ mn -p new import alice.tar.zst.age --dry-run  # what would be imported where
+$ mn -p new import alice.tar.zst.age
 ```
 
-The archive is JSON and can be read without `mn`: `age -d alice.json.age | jq`.
+The archive is a tar of JSON files (one per room) and the media, and can be
+unpacked without `mn`: `age -d alice.tar.zst.age | zstd -d | tar x`.
 It holds the decrypted messages and the room keys, so keep it as safe as the
 account. Messages the account cannot decrypt stay encrypted in it; the report
 counts them. `--room` (repeatable) exports only some rooms, `--limit N` only

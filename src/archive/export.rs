@@ -6,7 +6,6 @@ use std::fs::File;
 use anyhow::Context;
 use matrix_sdk::media::{MediaFormat, MediaRequestParameters};
 use matrix_sdk::room::MessagesOptions;
-use matrix_sdk::ruma::serde::Base64;
 use matrix_sdk::ruma::{OwnedRoomId, UInt};
 use matrix_sdk::{Room, RoomMemberships, RoomState};
 use serde::Serialize;
@@ -147,7 +146,7 @@ pub(crate) async fn export(client: &Client, opts: &Options) -> anyhow::Result<(A
                 };
                 match client.media().get_media_content(&request, false).await {
                     Ok(data) => {
-                        archive.media.insert(uri, Base64::new(data));
+                        archive.media.insert(uri, data);
                         room_report.media += 1;
                     }
                     Err(e) => {

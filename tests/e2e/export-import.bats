@@ -15,7 +15,7 @@ setup() {
     printf 'log line\n' >"$BATS_TEST_TMPDIR/backup.log"
     mn_on a1 send --room "$room" --attachment "$BATS_TEST_TMPDIR/backup.log" >/dev/null
 
-    archive=$BATS_TEST_TMPDIR/archive.json.age
+    archive=$BATS_TEST_TMPDIR/archive.tar.zst.age
     alice_new=$(new_user alice)
     login n1 "$alice_new"
 }

@@ -125,7 +125,7 @@ enum Command {
     /// a file encrypted with a passphrase (age; read on stdin if it is no
     /// terminal)
     Export {
-        /// The archive to write, e.g. archive.json.age
+        /// The archive to write, e.g. archive.tar.zst.age
         file: PathBuf,
 
         /// Only this room (repeatable); all joined rooms if omitted

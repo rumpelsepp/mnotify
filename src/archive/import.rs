@@ -329,7 +329,7 @@ async fn post(
             .and_then(|i| i["mimetype"].as_str())
             .and_then(|m| m.parse().ok())
             .unwrap_or_else(|| mime_guess::from_path(filename).first_or_octet_stream());
-        let mut config = attachment_config(&content_type, data.as_bytes());
+        let mut config = attachment_config(&content_type, data);
         config.txn_id = Some(txn_id);
         config.caption = Some(TextMessageEventContent::html(
             text("body").unwrap_or_default(),
@@ -338,7 +338,7 @@ async fn post(
         config.mentions = Some(Mentions::new());
         config.extra_content = Some(extra);
         let response = target
-            .send_attachment(filename, &content_type, data.as_bytes().to_vec(), config)
+            .send_attachment(filename, &content_type, data.clone(), config)
             .await?;
         return Ok(response.event_id);
     }
