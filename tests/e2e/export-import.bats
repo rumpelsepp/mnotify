@@ -1,0 +1,179 @@
+#!/usr/bin/env bats
+# mn export, mn import: rooms into an encrypted archive and into new rooms.
+#
+# Alice (device a1) and Bob (b1) talk in an encrypted room; Alice exports it
+# and imports it as her new account (device n1) on the same homeserver.
+
+setup() {
+    load helpers
+    E2E_TIMEOUT=120
+    alice_and_bob_in_room
+    mn_on b1 send --room "$room" "one" >/dev/null
+    first=$(mn_on b1 send --room "$room" "two")
+    mn_on a1 send --room "$room" --reply-to "$first" "an answer" >/dev/null
+    mn_on a1 send --room "$room" --emote "waves" >/dev/null
+    printf 'log line\n' >"$BATS_TEST_TMPDIR/backup.log"
+    mn_on a1 send --room "$room" --attachment "$BATS_TEST_TMPDIR/backup.log" >/dev/null
+
+    archive=$BATS_TEST_TMPDIR/archive.json.age
+    alice_new=$(new_user alice)
+    login n1 "$alice_new"
+}
+
+# export ARGS...: export as Alice with the passphrase "secret".
+export_archive() {
+    mn_on a1 --json export "$archive" "$@" <<<"secret"
+}
+
+# import ARGS...: import as Alice's new account; the report is in $output.
+import_archive() {
+    run --separate-stderr mn_on n1 --json import "$archive" "$@" <<<"secret"
+}
+
+# The messages of the room ROOM as the new account, as in `mn messages`.
+new_messages() {
+    run --separate-stderr mn_on n1 --json messages --room "$1" --limit 100
+    assert_success
+}
+
+@test "a room moves with sender, time, reply and file" {
+    run --separate-stderr export_archive
+    assert_success
+    assert_equal "$(jq -r '.rooms[0].room_id' <<<"$output")" "$room"
+    assert_equal "$(jq -r '.rooms[0].undecryptable' <<<"$output")" 0
+    assert_equal "$(jq -r '.rooms[0].media' <<<"$output")" 1
+    assert [ "$(jq -r .room_keys <<<"$output")" -ge 1 ]
+    assert_equal "$(stat -c %a "$archive")" 600
+
+    import_archive
+    assert_success
+    assert_equal "$(jq -r '.rooms[0].posted' <<<"$output")" 5
+    assert [ "$(jq -r .room_keys <<<"$output")" -ge 1 ]
+    new_room=$(jq -r '.rooms[0].target_room_id' <<<"$output")
+    refute [ "$new_room" = "$room" ]
+
+    new_messages "$new_room"
+    bodies=$(contents | jq -r '.[].body')
+    assert_regex "$(sed -n 1p <<<"$bodies")" "^\[[0-9-]{10} [0-9:]{5}\] bob-[^:]*: one$"
+    assert_regex "$(sed -n 2p <<<"$bodies")" "\] bob-[^:]*: two$"
+    assert_regex "$(sed -n 3p <<<"$bodies")" "\] alice-[^:]*: an answer$"
+    assert_regex "$(sed -n 4p <<<"$bodies")" "\] \* alice-[^ ]* waves$"
+    assert_regex "$(sed -n 5p <<<"$bodies")" "\] alice-[^:]*$"
+
+    # The reply points at the imported message.
+    two=$(jq -r '[.[] | select(.type == "m.room.message")][1].event_id' <<<"$output")
+    answer=$(contents | jq -c '.[2]')
+    assert_equal "$(jq -r '."m.relates_to"."m.in_reply_to".event_id' <<<"$answer")" "$two"
+    assert_equal "$(jq -r '."org.mnotify.import".room_id' <<<"$answer")" "$room"
+
+    # The file was uploaded again, by the new account.
+    file=$(contents | jq -c '.[4]')
+    assert_equal "$(jq -r .msgtype <<<"$file")" m.file
+    assert_equal "$(jq -r .filename <<<"$file")" backup.log
+    assert_equal "$(jq -r .info.size <<<"$file")" 9
+    run --separate-stderr mn_on a1 --json messages --room "$room" --limit 100
+    assert_success
+    old_url=$(contents | jq -r '.[4].file.url')
+    refute [ "$(jq -r .file.url <<<"$file")" = "$old_url" ]
+}
+
+@test "the archive is age with the passphrase; a wrong one fails" {
+    export_archive >/dev/null
+    assert_equal "$(head -c 21 "$archive")" "age-encryption.org/v1"
+
+    run mn_on n1 import "$archive" <<<"wrong"
+    assert_failure
+    assert_output --partial "wrong passphrase"
+}
+
+@test "an existing archive is only replaced with --force" {
+    export_archive >/dev/null
+
+    run export_archive
+    assert_failure
+    assert_output --partial "--force"
+
+    run export_archive --force
+    assert_success
+}
+
+@test "a second run posts nothing twice, --restart starts over" {
+    export_archive >/dev/null
+    import_archive
+    new_room=$(jq -r '.rooms[0].target_room_id' <<<"$output")
+
+    import_archive
+    assert_success
+    assert_equal "$(jq -r '.rooms[0].target_room_id' <<<"$output")" "$new_room"
+    assert_equal "$(jq -r '.rooms[0].posted' <<<"$output")" 0
+    assert_equal "$(jq -r '.rooms[0].posted_before' <<<"$output")" 5
+    new_messages "$new_room"
+    assert_equal "$(contents | jq length)" 5
+
+    import_archive --restart --limit 1
+    assert_success
+    refute [ "$(jq -r '.rooms[0].target_room_id' <<<"$output")" = "$new_room" ]
+    assert_equal "$(jq -r '.rooms[0].posted' <<<"$output")" 1
+
+    # Restarted into the same room, the messages are really posted again.
+    import_archive --restart --into "$new_room" --limit 1
+    assert_success
+    new_messages "$new_room"
+    assert_equal "$(contents | jq length)" 6
+}
+
+@test "an encrypted room is not imported into an unencrypted one" {
+    export_archive >/dev/null
+    plain=$(mn_on n1 room create --unencrypted)
+
+    import_archive --into "$plain"
+    assert_failure
+    assert_stderr --partial "not encrypted"
+}
+
+@test "--limit, --room, --into and --dry-run" {
+    other=$(mn_on a1 room create --name other)
+    mn_on a1 send --room "$other" "elsewhere" >/dev/null
+
+    run --separate-stderr export_archive --room "$room" --limit 3 --no-media --no-keys
+    assert_success
+    assert_equal "$(jq -r '.rooms | length' <<<"$output")" 1
+    assert_equal "$(jq -r '.rooms[0].complete' <<<"$output")" false
+    assert_equal "$(jq -r .room_keys <<<"$output")" 0
+
+    target=$(mn_on n1 room create --name target)
+    import_archive --into "$target" --dry-run
+    assert_success
+    assert_equal "$(jq -r '.rooms[0].target_room_id' <<<"$output")" "$target"
+    assert_equal "$(jq -r '.rooms[0].messages' <<<"$output")" 3
+    assert_equal "$(jq -r '.rooms[0].posted' <<<"$output")" 0
+    new_messages "$target"
+    assert_equal "$(contents | jq length)" 0
+
+    import_archive --into "$target" --limit 2
+    assert_success
+    new_messages "$target"
+    assert_equal "$(contents | jq length)" 2
+
+    import_archive --room '!unknown:localhost'
+    assert_failure
+    assert_stderr --partial "not in the archive"
+}
+
+@test "into a new account on another homeserver" {
+    require_homeserver2
+    alice_far=$(new_user2 alice)
+    mn_on n2 login "$alice_far" --homeserver "$E2E_HOMESERVER2" --device-name n2 \
+        <<<"$(password_of "$alice_far")" 2>/dev/null
+    export_archive >/dev/null
+
+    run --separate-stderr mn_on n2 --json import "$archive" <<<"secret"
+    assert_success
+    new_room=$(jq -r '.rooms[0].target_room_id' <<<"$output")
+    assert_regex "$new_room" ':localhost:8449$'
+
+    run --separate-stderr mn_on n2 --json messages --room "$new_room" --limit 100
+    assert_success
+    assert_equal "$(contents | jq length)" 5
+    assert_equal "$(contents | jq -r '.[4].filename')" backup.log
+}

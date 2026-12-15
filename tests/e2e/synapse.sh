@@ -2,7 +2,7 @@
 # Start, stop or inspect the throwaway Synapses of the e2e suite: the main
 # one (server name `localhost`, clients on port 8008) and a second one it
 # federates with (server name `localhost:8449`, clients on port 8009), for
-# what involves two homeservers, such as `mn migrate`.
+# what involves two homeservers, such as `mn import` into a new account.
 #
 #   tests/e2e/synapse.sh up | down | logs [2]
 #

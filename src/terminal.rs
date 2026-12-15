@@ -14,6 +14,24 @@ pub(crate) fn read_password() -> io::Result<String> {
     Ok(buf.trim_end_matches(['\r', '\n']).to_owned())
 }
 
+/// The passphrase of an archive (`mn export`, `mn import`): asked for on a
+/// terminal, twice with `confirm`; otherwise the first line of stdin.
+pub(crate) fn read_passphrase(confirm: bool) -> anyhow::Result<String> {
+    let passphrase = if io::stdin().is_terminal() {
+        let first = rpassword::prompt_password("archive passphrase: ")?;
+        if confirm && rpassword::prompt_password("repeat it: ")? != first {
+            anyhow::bail!("the passphrases differ");
+        }
+        first
+    } else {
+        let mut buf = String::new();
+        io::stdin().read_line(&mut buf)?;
+        buf.trim_end_matches(['\r', '\n']).to_owned()
+    };
+    anyhow::ensure!(!passphrase.is_empty(), "refusing an empty passphrase");
+    Ok(passphrase)
+}
+
 pub(crate) fn read_stdin_to_string() -> io::Result<String> {
     let mut buf = String::new();
     io::stdin().read_to_string(&mut buf)?;

@@ -12,9 +12,10 @@ use matrix_sdk::ruma::events::receipt::ReceiptThread;
 use matrix_sdk::ruma::events::{AnySyncTimelineEvent, Mentions};
 use matrix_sdk::ruma::presence::PresenceState;
 use matrix_sdk::ruma::serde::Raw;
-use matrix_sdk::ruma::{OwnedEventId, OwnedRoomOrAliasId, OwnedUserId};
+use matrix_sdk::ruma::{OwnedEventId, OwnedRoomId, OwnedRoomOrAliasId, OwnedUserId};
 use matrix_sdk::{Room, RoomState};
 
+mod archive;
 mod client;
 mod output;
 mod terminal;
@@ -120,6 +121,67 @@ enum Command {
     },
     /// Log out on the server and delete all local state
     Logout,
+    /// Export the joined rooms with their history, files and room keys into
+    /// a file encrypted with a passphrase (age; read on stdin if it is no
+    /// terminal)
+    Export {
+        /// The archive to write, e.g. archive.json.age
+        file: PathBuf,
+
+        /// Only this room (repeatable); all joined rooms if omitted
+        #[arg(short, long, value_name = "ROOM")]
+        room: Vec<OwnedRoomOrAliasId>,
+
+        /// Only the latest N events per room, e.g. to try it out
+        #[arg(long, value_name = "N")]
+        limit: Option<usize>,
+
+        /// Leave out the room keys
+        #[arg(long)]
+        no_keys: bool,
+
+        /// Leave out the files (images, ...); imported messages then link to
+        /// the originals, as long as their server has them
+        #[arg(long)]
+        no_media: bool,
+
+        /// Replace an existing file
+        #[arg(short, long)]
+        force: bool,
+    },
+    /// Post the messages of an archive from `mn export` as yourself, each
+    /// with its sender and time, into a new room per archived room (or
+    /// --into one). Resumable; a second run continues where the first stopped
+    Import {
+        /// The archive written by `mn export`
+        file: PathBuf,
+
+        /// Only this room of the archive, by its room ID (repeatable)
+        #[arg(short, long, value_name = "ROOM_ID")]
+        room: Vec<OwnedRoomId>,
+
+        /// Post into this room instead of creating one; needs exactly one
+        /// archived room
+        #[arg(long, value_name = "ROOM")]
+        into: Option<OwnedRoomOrAliasId>,
+
+        /// Only the latest N messages per room, e.g. to try it out
+        #[arg(long, value_name = "N")]
+        limit: Option<usize>,
+
+        /// Do not import the room keys
+        #[arg(long)]
+        no_keys: bool,
+
+        /// Forget an earlier import of the rooms and start over (in a new
+        /// room, unless --into)
+        #[arg(long)]
+        restart: bool,
+
+        /// Only show what would be imported
+        #[arg(short = 'n', long)]
+        dry_run: bool,
+    },
     /// Dump the latest messages of a room
     Messages {
         #[command(flatten)]
@@ -299,9 +361,12 @@ impl Command {
             Command::Room {
                 action: RoomAction::Info { room },
             } => SyncNeed::Room(&room.room),
+            // `import` posts into rooms it created in an earlier run.
             Command::Room {
                 action: RoomAction::List,
-            } => SyncNeed::AllRooms,
+            }
+            | Command::Export { .. }
+            | Command::Import { .. } => SyncNeed::AllRooms,
             Command::Room { .. }
             | Command::Homeserver { .. }
             | Command::Logout
@@ -570,6 +635,63 @@ async fn run(
         }
         Command::Logout => {
             client.logout().await?;
+        }
+        Command::Export {
+            file,
+            room,
+            limit,
+            no_keys,
+            no_media,
+            force,
+        } => {
+            // Before the export, which can take long.
+            if !force && file.exists() {
+                bail!("{} exists; pass --force to replace it", file.display());
+            }
+            let passphrase = terminal::read_passphrase(true)?;
+            let mut rooms = Vec::new();
+            for r in &room {
+                rooms.push(client.resolve_room_id(r).await?);
+            }
+            let opts = archive::export::Options {
+                rooms,
+                limit,
+                keys: !no_keys,
+                media: !no_media,
+            };
+            let (archive, report) = archive::export::export(client, &opts).await?;
+            archive.write(&file, &passphrase, force)?;
+            output::print(json, &report)?;
+        }
+        Command::Import {
+            file,
+            room,
+            into,
+            limit,
+            no_keys,
+            restart,
+            dry_run,
+        } => {
+            let passphrase = terminal::read_passphrase(false)?;
+            let archive = archive::Archive::read(&file, &passphrase)?;
+            let into = match into {
+                Some(room) => Some(client.joined_room(&room).await?),
+                None => None,
+            };
+            let opts = archive::import::Options {
+                rooms: room,
+                into,
+                limit,
+                keys: !no_keys,
+                restart,
+                dry_run,
+            };
+            let report = archive::import::import(client, archive, &opts).await?;
+            output::print(json, &report)?;
+            let failed = report.failed();
+            if failed > 0 {
+                bail!("{failed} rooms failed; run mn import again to continue");
+            }
         }
         Command::Messages {
             room,

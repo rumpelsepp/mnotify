@@ -28,6 +28,7 @@ management beyond creating and joining rooms. What it does support, using the ca
 | Threads | ✅ supported | Start or continue a thread with `send --thread` (text, notices, files), read one with `messages --thread`; replies stay in their thread |
 | Spaces | ✗ | Spaces are flagged in `mn room list`, nothing more |
 | Multiple accounts | ✅ supported | One login per profile, select with `-p`/`--profile`; also several devices of one account side by side |
+| Export / import | ✅ supported | `mn export` writes rooms, history, files and room keys into a passphrase-encrypted archive; `mn import` posts the messages into new rooms, e.g. of a new account on another homeserver |
 | Invisible crypto (MSC4153) | ✅ supported | Room keys only for cross-signed devices, messages from other devices are ignored; `mn` cross-signs a new account itself |
 | Sliding sync | ✅ supported | Simplified sliding sync (MSC4186) where the homeserver offers it, `/v3/sync` otherwise |
 | Voice / video calls | ✗ | Out of scope |
@@ -239,6 +240,53 @@ instead.
 
 `mn recovery status` reports the current state.
 
+## Export and import
+
+`mn export` writes the joined rooms with their history (as far back as the
+account can see it), the files in it and the room keys into one file,
+encrypted with a passphrase via [age](https://age-encryption.org). `mn
+import` posts the messages of such an archive as yourself into rooms, e.g.
+after moving to a new account on another homeserver:
+
+```
+$ mn -p old recovery recover                 # so the room keys come from the key backup
+$ mn -p old export alice.json.age            # asks for a passphrase (or reads it from stdin)
+$ mn -p new import alice.json.age --dry-run  # what would be imported where
+$ mn -p new import alice.json.age
+```
+
+The archive is JSON and can be read without `mn`: `age -d alice.json.age | jq`.
+It holds the decrypted messages and the room keys, so keep it as safe as the
+account. Messages the account cannot decrypt stay encrypted in it; the report
+counts them. `--room` (repeatable) exports only some rooms, `--limit N` only
+the latest N events per room, `--no-media` leaves out the files, `--no-keys`
+the room keys. The files are held in memory until the archive is written;
+with a lot of large files, export without them.
+
+`mn import` creates a room per archived room (same name, topic and
+encryption), with only you in it; invite others afterwards. Every message
+starts with its sender and time, `[2024-05-01 14:03] Bob: …`; its original
+sender, room and event ID are kept in `org.mnotify.import` in its content.
+Edits are applied, replies and threads point at the imported messages, emotes
+become text, files are uploaded again (archived without files, they link to
+the originals as long as the old server has them). Reactions, room state and
+undecryptable messages are left out. The room keys go into the account and its
+key backup (`--no-keys` skips them): with them, the new account can read the
+old rooms if it joins them.
+
+`--room <ROOM_ID>` (repeatable) imports only some rooms of the archive,
+`--into <ROOM>` posts one of them into an existing room, `--limit N` only the
+latest N messages per room, `--dry-run` changes nothing. The import is
+resumable: what was posted is kept per room in
+`$XDG_STATE_HOME/mnotify/<profile>/<user>/import/<room ID>.jsonl`, and a
+second run continues after the last posted message, in the same room;
+older messages it never posted (e.g. after `--limit`) stay out.
+`--restart` forgets that and starts over, in a new room unless `--into`.
+An encrypted room is only imported into an encrypted one. Homeservers limit
+how fast an account may post (Synapse: `rc_message`), so a long history takes
+a while; on your own server, an admin can lift the limit for the account
+(Synapse admin API: `override_ratelimit`).
+
 ## Command overview
 
 | Command | Purpose |
@@ -253,6 +301,7 @@ instead.
 | `mn redact` | Delete an event |
 | `mn typing` | Show / hide the typing indicator |
 | `mn verify`, `mn recovery` | Device verification and key backup |
+| `mn export <file>`, `mn import <file>` | Rooms with history, files and room keys into an encrypted archive / its messages into new rooms, see [Export and import](#export-and-import) |
 | `mn whoami`, `mn homeserver` | Account and server info |
 | `mn clean <user>` | Delete local state without contacting the server |
 
@@ -379,6 +428,7 @@ All state lives in one directory per profile, `$XDG_STATE_HOME/mnotify/$PROFILE/
 - `$PROFILE/$USER_ID/session.json` -- session + store passphrase, only if no keyring is used.
 - `$PROFILE/$USER_ID/store/` -- the SQLite state/crypto store, encrypted with the store passphrase.
 - `$PROFILE/$USER_ID/lock` -- held by the running `mn` process, see [Concurrent invocations](#concurrent-invocations).
+- `$PROFILE/$USER_ID/import/$ROOM_ID.jsonl` -- progress of `mn import`, see [Export and import](#export-and-import).
 
 In the system keyring, the secrets are stored under the service `mnotify`
 (profile `default`) or `mnotify/$PROFILE`, with the user ID as the account.

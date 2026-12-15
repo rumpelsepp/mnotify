@@ -94,6 +94,26 @@ fn image_attachment_config(data: &[u8]) -> AttachmentConfig {
     config
 }
 
+/// The metadata of a file to send: its size, and for an image its
+/// dimensions and a thumbnail.
+pub(crate) fn attachment_config(content_type: &mime::Mime, data: &[u8]) -> AttachmentConfig {
+    // The SDK leaves out the size unless it is given, and clients then
+    // cannot say how large a file is before downloading it.
+    let size = UInt::new(data.len() as u64);
+    match content_type.type_() {
+        mime::IMAGE => image_attachment_config(data),
+        mime::AUDIO => AttachmentConfig::new().info(AttachmentInfo::Audio(BaseAudioInfo {
+            size,
+            ..Default::default()
+        })),
+        mime::VIDEO => AttachmentConfig::new().info(AttachmentInfo::Video(BaseVideoInfo {
+            size,
+            ..Default::default()
+        })),
+        _ => AttachmentConfig::new().info(AttachmentInfo::File(BaseFileInfo { size })),
+    }
+}
+
 impl super::Client {
     /// Resolve a room ID or alias to a room ID. An alias costs one request.
     pub(crate) async fn resolve_room_id(
@@ -198,21 +218,7 @@ impl super::Client {
         let data = fs::read(path).with_context(|| format!("could not read {}", path.display()))?;
         let content_type = mime_guess::from_path(path).first_or_octet_stream();
 
-        // The SDK leaves out the size unless it is given, and clients then
-        // cannot say how large a file is before downloading it.
-        let size = UInt::new(data.len() as u64);
-        let mut config = match content_type.type_() {
-            mime::IMAGE => image_attachment_config(&data),
-            mime::AUDIO => AttachmentConfig::new().info(AttachmentInfo::Audio(BaseAudioInfo {
-                size,
-                ..Default::default()
-            })),
-            mime::VIDEO => AttachmentConfig::new().info(AttachmentInfo::Video(BaseVideoInfo {
-                size,
-                ..Default::default()
-            })),
-            _ => AttachmentConfig::new().info(AttachmentInfo::File(BaseFileInfo { size })),
-        };
+        let mut config = attachment_config(&content_type, &data);
         config.reply = addressing.relation.map(Into::into);
         config.mentions = Some(addressing.mentions);
 
