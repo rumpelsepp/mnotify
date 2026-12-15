@@ -32,8 +32,7 @@ pub(crate) fn parse_name(name: &str) -> Result<String, String> {
     }
 }
 
-/// A profile: its name decides where its state and secrets live. Several
-/// can be open at once (`mn migrate` uses two).
+/// A profile: its name decides where its state and secrets live.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Profile(String);
 

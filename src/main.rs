@@ -16,7 +16,6 @@ use matrix_sdk::ruma::{OwnedEventId, OwnedRoomOrAliasId, OwnedUserId};
 use matrix_sdk::{Room, RoomState};
 
 mod client;
-mod migrate;
 mod output;
 mod terminal;
 
@@ -121,35 +120,6 @@ enum Command {
     },
     /// Log out on the server and delete all local state
     Logout,
-    /// Move the rooms of one account to another (e.g. before the old
-    /// homeserver is shut down): invite, raise the power level, join, copy
-    /// the room keys, verify the history, mark DMs, then leave with the old
-    /// account. Resumable; run it again until every room is done
-    Migrate {
-        /// Profile logged in as the old account
-        #[arg(long, value_parser = profile::parse_name)]
-        from: String,
-
-        /// Profile logged in as the new account
-        #[arg(long, value_parser = profile::parse_name)]
-        to: String,
-
-        /// Only show what would be done
-        #[arg(short = 'n', long)]
-        dry_run: bool,
-
-        /// Only this room (repeatable); all joined rooms if omitted
-        #[arg(short, long, value_name = "ROOM")]
-        room: Vec<OwnedRoomOrAliasId>,
-
-        /// Do not leave with the old account
-        #[arg(long)]
-        keep_old: bool,
-
-        /// Leave even if the new account misses events or room keys
-        #[arg(long)]
-        allow_incomplete: bool,
-    },
     /// Dump the latest messages of a room
     Messages {
         #[command(flatten)]
@@ -264,13 +234,6 @@ enum RoomAction {
         #[command(flatten)]
         room: RoomArg,
     },
-    /// Mark each DM (m.direct) as DM with the room's current members, e.g.
-    /// after partners moved to new accounts with `mn migrate`
-    FixDirect {
-        /// Only show what would change
-        #[arg(short = 'n', long)]
-        dry_run: bool,
-    },
     /// Create a room and print its ID; end-to-end encrypted unless --unencrypted
     Create {
         /// Room name shown to members
@@ -325,11 +288,10 @@ impl Command {
     fn sync_need(&self) -> SyncNeed<'_> {
         match self {
             // `sync` runs its own loop; `login` and `clean` have no session
-            // yet; `migrate` has two.
-            Command::Clean { .. }
-            | Command::Login { .. }
-            | Command::Sync { .. }
-            | Command::Migrate { .. } => SyncNeed::Nothing,
+            // yet.
+            Command::Clean { .. } | Command::Login { .. } | Command::Sync { .. } => {
+                SyncNeed::Nothing
+            }
             Command::Messages { room, .. }
             | Command::Redact { room, .. }
             | Command::Send { room, .. }
@@ -338,7 +300,7 @@ impl Command {
                 action: RoomAction::Info { room },
             } => SyncNeed::Room(&room.room),
             Command::Room {
-                action: RoomAction::List | RoomAction::FixDirect { .. },
+                action: RoomAction::List,
             } => SyncNeed::AllRooms,
             Command::Room { .. }
             | Command::Homeserver { .. }
@@ -441,10 +403,6 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    if let Command::Migrate { .. } = &args.command {
-        return run_migrate(args.command, sync_settings, args.json).await;
-    }
-
     let client = create_client(&profile, &args.command).await?;
     // The default for every sync request, /v3/sync and sliding sync alike.
     client.set_presence(args.presence, None, false).await?;
@@ -487,9 +445,7 @@ async fn run(
     }
 
     match command {
-        Command::Clean { .. } | Command::Migrate { .. } => {
-            unreachable!("handled before the client is built")
-        }
+        Command::Clean { .. } => unreachable!("handled before the client is built"),
         Command::Homeserver {
             force,
             include_token,
@@ -614,11 +570,6 @@ async fn run(
         }
         Command::Logout => {
             client.logout().await?;
-        }
-        Command::Room {
-            action: RoomAction::FixDirect { dry_run },
-        } => {
-            output::print(json, &migrate::fix_direct(client, dry_run).await?)?;
         }
         Command::Messages {
             room,
@@ -807,64 +758,5 @@ async fn run(
         }
     };
 
-    Ok(())
-}
-
-/// `mn migrate`: two clients, one per profile, in one process.
-async fn run_migrate(
-    command: Command,
-    sync_settings: SyncSettings,
-    json: bool,
-) -> anyhow::Result<()> {
-    let Command::Migrate {
-        from,
-        to,
-        dry_run,
-        room,
-        keep_old,
-        allow_incomplete,
-    } = command
-    else {
-        unreachable!("only called for migrate");
-    };
-    anyhow::ensure!(from != to, "--from and --to name the same profile");
-
-    let old = Client::from_meta(&Profile::new(from))
-        .await?
-        .ensure_logged_in()?;
-    let new = Client::from_meta(&Profile::new(to))
-        .await?
-        .ensure_logged_in()?;
-    for client in [&old, &new] {
-        client
-            .catch_up(Scope::AllRooms, sync_settings.clone())
-            .await?;
-    }
-
-    let mut rooms = Vec::new();
-    for r in &room {
-        rooms.push(old.resolve_room_id(r).await?);
-    }
-    let opts = migrate::Options {
-        dry_run,
-        rooms,
-        keep_old,
-        allow_incomplete,
-        sync_settings,
-    };
-    let result = migrate::migrate(&old, &new, &opts).await;
-
-    for client in [&old, &new] {
-        client
-            .encryption()
-            .wait_for_e2ee_initialization_tasks()
-            .await;
-    }
-    let report = result?;
-    output::print(json, &report)?;
-    let unfinished = report.unfinished(keep_old);
-    if !dry_run && unfinished > 0 {
-        bail!("{unfinished} rooms are not done yet; run mn migrate again");
-    }
     Ok(())
 }
