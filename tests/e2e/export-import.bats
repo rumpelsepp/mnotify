@@ -86,6 +86,16 @@ new_messages() {
     assert_output --partial "wrong passphrase"
 }
 
+@test "without a file name, the archive is named after the account and time" {
+    dir=$BATS_TEST_TMPDIR/out
+    mkdir "$dir"
+    run --separate-stderr mn_on a1 --json export "$dir" --no-media --no-keys <<<"secret"
+    assert_success
+    file=$(jq -r .file <<<"$output")
+    assert_regex "$file" "^$dir/mn-export-alice-[^/]*_localhost-[0-9]{8}-[0-9]{6}\.tar\.zst\.age$"
+    assert [ -f "$file" ]
+}
+
 @test "an existing archive is only replaced with --force" {
     export_archive >/dev/null
 

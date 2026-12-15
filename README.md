@@ -251,13 +251,17 @@ after moving to a new account on another homeserver:
 
 ```
 $ mn -p old recovery recover                     # so the room keys come from the key backup
-$ mn -p old export alice.tar.zst.age            # asks for a passphrase (or reads it from stdin)
-$ mn -p new import alice.tar.zst.age --dry-run  # what would be imported where
-$ mn -p new import alice.tar.zst.age
+$ mn -p old export                              # asks for a passphrase (or reads it from stdin)
+…
+written to mn-export-alice_example.org-20261215-165030.tar.zst.age
+$ mn -p new import mn-export-alice_….tar.zst.age --dry-run  # what would be imported where
+$ mn -p new import mn-export-alice_….tar.zst.age
 ```
 
+Without a file name, `mn export` names the archive after the account and the
+time and writes it into the current directory, or into the directory given.
 The archive is a tar of JSON files (one per room) and the media, and can be
-unpacked without `mn`: `age -d alice.tar.zst.age | zstd -d | tar x`.
+unpacked without `mn`: `age -d mn-export-….tar.zst.age | zstd -d | tar x`.
 It holds the decrypted messages and the room keys, so keep it as safe as the
 account. Messages the account cannot decrypt stay encrypted in it; the report
 counts them. `--room` (repeatable) exports only some rooms, `--limit N` only
@@ -303,7 +307,7 @@ a while; on your own server, an admin can lift the limit for the account
 | `mn redact` | Delete an event |
 | `mn typing` | Show / hide the typing indicator |
 | `mn verify`, `mn recovery` | Device verification and key backup |
-| `mn export <file>`, `mn import <file>` | Rooms with history, files and room keys into an encrypted archive / its messages into new rooms, see [Export and import](#export-and-import) |
+| `mn export [<file>]`, `mn import <file>` | Rooms with history, files and room keys into an encrypted archive / its messages into new rooms, see [Export and import](#export-and-import) |
 | `mn whoami`, `mn homeserver` | Account and server info |
 | `mn clean <user>` | Delete local state without contacting the server |
 

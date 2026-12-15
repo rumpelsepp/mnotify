@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use age::secrecy::SecretString;
 use anyhow::{Context, bail};
 use matrix_sdk::ruma::events::room::MediaSource;
-use matrix_sdk::ruma::{MxcUri, OwnedRoomId, OwnedUserId};
+use matrix_sdk::ruma::{MxcUri, OwnedRoomId, OwnedUserId, UserId};
 use matrix_sdk_crypto::olm::ExportedRoomKey;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -48,6 +48,23 @@ pub(crate) struct Archive {
     /// The room keys, as in a decrypted Element key export.
     #[serde(skip)]
     pub(crate) room_keys: Vec<ExportedRoomKey>,
+}
+
+/// The default file name of an export of `user_id` at `time`:
+/// `mn-export-<localpart>_<server>-<YYYYmmdd-HHMMSS>.tar.zst.age`, with
+/// anything but ASCII letters, digits, `.` and `-` in the user ID as `_`.
+pub(crate) fn file_name(user_id: &UserId, time: &jiff::ZonedDateTime) -> String {
+    let user: String = format!("{}_{}", user_id.localpart(), user_id.server_name())
+        .chars()
+        .map(|c| match c {
+            'a'..='z' | 'A'..='Z' | '0'..='9' | '.' | '-' => c,
+            _ => '_',
+        })
+        .collect();
+    format!(
+        "mn-export-{user}-{}.tar.zst.age",
+        time.strftime("%Y%m%d-%H%M%S")
+    )
 }
 
 const HEADER_FILE: &str = "archive.json";
@@ -277,6 +294,16 @@ fn content_media(content: &Value) -> Option<(String, MediaSource)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_name_is_safe() {
+        let time: jiff::ZonedDateTime = "2026-12-15T16:50:30+01:00[Europe/Berlin]".parse().unwrap();
+        let user = <&UserId>::try_from("@a/b=c:example.org:8448").unwrap();
+        assert_eq!(
+            file_name(user, &time),
+            "mn-export-a_b_c_example.org_8448-20261215-165030.tar.zst.age"
+        );
+    }
 
     #[test]
     fn pack_and_unpack_round_trip() {

@@ -127,8 +127,9 @@ enum Command {
     /// a file encrypted with a passphrase (age; read on stdin if it is no
     /// terminal)
     Export {
-        /// The archive to write, e.g. archive.tar.zst.age
-        file: PathBuf,
+        /// The archive to write, or a directory for it; by default
+        /// mn-export-<user>-<time>.tar.zst.age in the current directory
+        file: Option<PathBuf>,
 
         /// Only this room (repeatable); all joined rooms if omitted
         #[arg(short, long, value_name = "ROOM", value_parser = rooms::parse_room)]
@@ -648,6 +649,13 @@ async fn run(
             no_media,
             force,
         } => {
+            let user_id = client.user_id().context("not logged in")?;
+            let file = match file {
+                Some(file) if !file.is_dir() => file,
+                dir => dir
+                    .unwrap_or_default()
+                    .join(archive::file_name(user_id, &jiff::ZonedDateTime::now())),
+            };
             // Before the export, which can take long.
             if !force && file.exists() {
                 bail!("{} exists; pass --force to replace it", file.display());
@@ -663,8 +671,9 @@ async fn run(
                 keys: !no_keys,
                 media: !no_media,
             };
-            let (archive, report) = archive::export::export(client, &opts).await?;
+            let (archive, mut report) = archive::export::export(client, &opts).await?;
             archive.write(&file, &passphrase, force)?;
+            report.file = file;
             output::print(json, &report)?;
         }
         Command::Import {

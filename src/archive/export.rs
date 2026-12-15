@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::fs::File;
+use std::path::PathBuf;
 
 use anyhow::Context;
 use matrix_sdk::media::{MediaFormat, MediaRequestParameters};
@@ -43,6 +44,8 @@ pub(crate) struct RoomReport {
 
 #[derive(Serialize)]
 pub(crate) struct Report {
+    /// The archive written; set by the caller.
+    pub(crate) file: PathBuf,
     room_keys: usize,
     rooms: Vec<RoomReport>,
 }
@@ -74,8 +77,10 @@ impl Output for Report {
         }
         format!(
             "{table}
-{} room keys",
-            self.room_keys
+{} room keys
+written to {}",
+            self.room_keys,
+            self.file.display()
         )
     }
 }
@@ -107,6 +112,7 @@ pub(crate) async fn export(client: &Client, opts: &Options) -> anyhow::Result<(A
 
     let mut archive = Archive::new(user_id);
     let mut report = Report {
+        file: PathBuf::new(),
         room_keys: 0,
         rooms: Vec::new(),
     };
