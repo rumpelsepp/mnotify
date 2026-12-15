@@ -16,12 +16,13 @@ use jiff::tz::TimeZone;
 use matrix_sdk::Room;
 use matrix_sdk::RoomState;
 use matrix_sdk::ruma::events::Mentions;
+use matrix_sdk::ruma::events::room::avatar::ImageInfo;
 use matrix_sdk::ruma::events::room::message::TextMessageEventContent;
 use matrix_sdk::ruma::{OwnedEventId, OwnedRoomId, OwnedTransactionId, RoomId};
 use matrix_sdk_crypto::olm::ExportedRoomKey;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use tracing::info;
+use tracing::{info, warn};
 
 use super::{Archive, ArchivedRoom, KeyFile, MEDIA_TYPES, content_media, random_passphrase};
 use crate::client::room::attachment_config;
@@ -184,7 +185,12 @@ pub(crate) async fn pick(
         (Some(into), Some(earlier)) if into.room_id() != earlier => {
             bail!("already imported into {earlier}; pass --restart to start over in another room")
         }
-        (Some(into), _) => Some(into),
+        (Some(into), earlier) => {
+            if earlier.is_some() {
+                note = " (where an earlier run imported it)";
+            }
+            Some(into)
+        }
         (None, Some(earlier)) => {
             note = " (where an earlier run imported it)";
             Some(
@@ -267,6 +273,11 @@ pub(crate) async fn pick(
             let samples = samples(&events);
             if samples.is_empty() {
                 summary.push_str("    (no recent messages)\n");
+            } else if note.is_empty() {
+                summary.push_str(
+                    "warning: the room is not empty; the imported messages come after the ones \
+                     in it\n",
+                );
             }
             for event in samples {
                 let raw = serde_json::value::to_raw_value(event)?;
@@ -453,7 +464,7 @@ async fn import_room(
     let target = match target {
         Some(target) => target,
         None => {
-            client
+            let target = client
                 .create_room(NewRoom {
                     name: Some(
                         room.name
@@ -466,7 +477,11 @@ async fn import_room(
                     public: false,
                     encrypted: room.is_encrypted,
                 })
-                .await?
+                .await?;
+            if let Some(avatar) = &room.avatar {
+                set_avatar(&target, archive, avatar).await;
+            }
+            target
         }
     };
     if progress.target.is_none() {
@@ -495,6 +510,35 @@ async fn import_room(
         target.room_id()
     );
     Ok(())
+}
+
+/// Give a new room the avatar of the archived one: uploaded again if the
+/// archive has its file, else linked to the original. A failure only costs
+/// the avatar.
+async fn set_avatar(target: &Room, archive: &Archive, avatar: &Value) {
+    let Some(uri) = avatar["url"].as_str() else {
+        return;
+    };
+    let mut info: Option<ImageInfo> = serde_json::from_value(avatar["info"].clone()).ok();
+    let result = match archive.media.get(uri) {
+        Some(data) => {
+            // The thumbnail stays on the old server; better none than that.
+            if let Some(info) = &mut info {
+                info.thumbnail_url = None;
+                info.thumbnail_info = None;
+            }
+            let mime = info
+                .as_ref()
+                .and_then(|i| i.mimetype.as_deref())
+                .and_then(|m| m.parse().ok())
+                .unwrap_or(mime::APPLICATION_OCTET_STREAM);
+            target.upload_avatar(&mime, data.clone(), info).await
+        }
+        None => target.set_avatar_url(uri.into(), info).await,
+    };
+    if let Err(e) = result {
+        warn!("cannot set the avatar of {}: {e}", target.room_id());
+    }
 }
 
 /// Post one message; a file is uploaded again if the archive has it.
@@ -921,6 +965,7 @@ mod tests {
             is_direct: false,
             is_encrypted: true,
             members: BTreeMap::from([("@bob:example.org".to_owned(), Some("Bob".to_owned()))]),
+            avatar: None,
             complete: true,
             events,
         }

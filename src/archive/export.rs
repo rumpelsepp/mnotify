@@ -5,8 +5,11 @@ use std::fs::File;
 use std::path::PathBuf;
 
 use anyhow::Context;
+use matrix_sdk::deserialized_responses::RawAnySyncOrStrippedState;
 use matrix_sdk::media::{MediaFormat, MediaRequestParameters};
 use matrix_sdk::room::MessagesOptions;
+use matrix_sdk::ruma::events::StateEventType;
+use matrix_sdk::ruma::events::room::MediaSource;
 use matrix_sdk::ruma::{OwnedRoomId, UInt};
 use matrix_sdk::{Room, RoomMemberships, RoomState};
 use serde::Serialize;
@@ -163,6 +166,13 @@ pub(crate) async fn export(client: &Client, opts: &Options) -> anyhow::Result<(A
             }
         }
 
+        let is_direct = room.is_direct().await?;
+        let avatar = if is_direct {
+            None
+        } else {
+            avatar(client, &mut archive, room, opts.media, &mut room_report).await
+        };
+
         let mut members = std::collections::BTreeMap::new();
         for member in room.members(RoomMemberships::empty()).await? {
             members.insert(
@@ -175,7 +185,8 @@ pub(crate) async fn export(client: &Client, opts: &Options) -> anyhow::Result<(A
             name: room.name(),
             display_name: room_report.name.clone(),
             topic: room.topic(),
-            is_direct: room.is_direct().await?,
+            is_direct,
+            avatar,
             is_encrypted: encrypted,
             members,
             complete,
@@ -190,6 +201,45 @@ pub(crate) async fn export(client: &Client, opts: &Options) -> anyhow::Result<(A
         report.room_keys = archive.room_keys.len();
     }
     Ok((archive, report))
+}
+
+/// The `m.room.avatar` content of `room`, if it has an avatar; with `media`,
+/// its file goes into the archive (and counts in `report`). A failure only
+/// costs the avatar.
+async fn avatar(
+    client: &Client,
+    archive: &mut Archive,
+    room: &Room,
+    media: bool,
+    report: &mut RoomReport,
+) -> Option<Value> {
+    let state = match room.get_state_event(StateEventType::RoomAvatar, "").await {
+        Ok(Some(RawAnySyncOrStrippedState::Sync(raw))) => raw,
+        Ok(_) => return None,
+        Err(e) => {
+            warn!("cannot read the avatar of {}: {e}", room.room_id());
+            return None;
+        }
+    };
+    let content = serde_json::from_str::<Value>(state.json().get()).ok()?["content"].take();
+    let uri = content["url"].as_str()?.to_owned();
+    if media && !archive.media.contains_key(&uri) {
+        let request = MediaRequestParameters {
+            source: MediaSource::Plain(uri.as_str().into()),
+            format: MediaFormat::File,
+        };
+        match client.media().get_media_content(&request, false).await {
+            Ok(data) => {
+                archive.media.insert(uri.clone(), data);
+                report.media += 1;
+            }
+            Err(e) => {
+                warn!("cannot download the avatar of {}: {e}", room.room_id());
+                report.media_failed += 1;
+            }
+        }
+    }
+    Some(content)
 }
 
 /// The timeline of `room`, oldest first: everything the account can see, or

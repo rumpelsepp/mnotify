@@ -83,6 +83,10 @@ pub(crate) struct ArchivedRoom {
     pub(crate) is_encrypted: bool,
     /// The display names of the members, also of those who left.
     pub(crate) members: BTreeMap<String, Option<String>>,
+    /// The `m.room.avatar` content (`url`, `info`) of a group room; its
+    /// file is in `media` unless exported without files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) avatar: Option<Value>,
     /// Whether `events` goes back as far as the account could see, i.e. no
     /// `--limit` cut it short.
     pub(crate) complete: bool,
@@ -363,6 +367,7 @@ mod tests {
                 is_direct: false,
                 is_encrypted: true,
                 members: BTreeMap::new(),
+                avatar: None,
                 complete: true,
                 events: vec![serde_json::json!({"type": "m.room.message"})],
             });

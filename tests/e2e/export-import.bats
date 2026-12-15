@@ -143,18 +143,43 @@ new_messages() {
     assert_failure
     assert_stderr --partial "pass --yes"
 
+    mn_on n1 send --room "$target" "already here" >/dev/null
     import_archive "$name" --yes --limit 2
     assert_success
+    assert_stderr --partial "the room is not empty"
     assert_equal "$(jq -r '.rooms[0].room_id' <<<"$output")" "$room"
     assert_equal "$(jq -r '.rooms[0].target_room_id' <<<"$output")" "$target"
     assert_regex "$stderr" "from the archive: .* \($room\)"
     assert_regex "$stderr" "into: .* \($target\)"
     new_messages "$target"
-    assert_equal "$(contents | jq length)" 2
+    assert_equal "$(contents | jq length)" 3
 
     import_archive "no such room" --yes
     assert_failure
     assert_stderr --partial "no room named"
+}
+
+@test "a group room takes its avatar along into the new room" {
+    group=$(mn_on a1 room create --name group)
+    token=$(token_of a1)
+    python3 "$BATS_TEST_DIRNAME/make_png.py" 64 64 "$BATS_TEST_TMPDIR/avatar.png"
+    avatar=$(curl --silent --header "Authorization: Bearer $token" \
+        --header "Content-Type: image/png" --data-binary "@$BATS_TEST_TMPDIR/avatar.png" \
+        "$E2E_HOMESERVER/_matrix/media/v3/upload" | jq -r .content_uri)
+    client_api "$token" "/rooms/$(jq -rn --arg r "$group" '$r|@uri')/state/m.room.avatar" \
+        --request PUT --data "{\"url\": \"$avatar\", \"info\": {\"mimetype\": \"image/png\"}}" \
+        >/dev/null
+    mn_on a1 send --room "$group" "hello group" >/dev/null
+
+    export_archive --room "$group" --no-keys >/dev/null
+    import_archive --no-keys
+    assert_success
+    new_group=$(jq -r '.rooms[0].target_room_id' <<<"$output")
+    state=$(client_api "$(token_of n1)" \
+        "/rooms/$(jq -rn --arg r "$new_group" '$r|@uri')/state/m.room.avatar")
+    assert_regex "$(jq -r .url <<<"$state")" "^mxc://"
+    refute [ "$(jq -r .url <<<"$state")" = "$avatar" ]
+    assert_equal "$(jq -r .info.mimetype <<<"$state")" image/png
 }
 
 @test "an encrypted room is not imported into an unencrypted one" {

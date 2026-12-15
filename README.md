@@ -244,10 +244,10 @@ instead.
 ## Export and import
 
 `mn export` writes the joined rooms with their history (as far back as the
-account can see it), the files in it and the room keys into one file,
-encrypted with a passphrase via [age](https://age-encryption.org). `mn
-import` posts the messages of such an archive as yourself into rooms, e.g.
-after moving to a new account on another homeserver:
+account can see it), the files in it (and the avatar of group rooms) and the
+room keys into one file, encrypted with a passphrase via
+[age](https://age-encryption.org). `mn import` posts the messages of such an
+archive as yourself into rooms, e.g. after moving to a new account on another homeserver:
 
 ```
 $ mn -p old recovery recover                     # so the room keys come from the key backup
@@ -270,13 +270,14 @@ the room keys. The files are held in memory until the archive is written;
 with a lot of large files, export without them.
 
 `mn import` creates a room per archived room (same name, topic and
-encryption), with only you in it; invite others afterwards. Every message
-starts with its sender and time, `[2024-05-01 14:03] Bob: …`; its original
-sender, room and event ID are kept in `org.mnotify.import` in its content.
-Edits are applied, replies and threads point at the imported messages, emotes
-become text, files are uploaded again (archived without files, they link to
-the originals as long as the old server has them). Reactions, room state and
-undecryptable messages are left out. The room keys go into the account and its
+encryption, and the avatar of a group room), with only you in it; invite
+others afterwards. Every message starts with its sender and time,
+`[2024-05-01 14:03] Bob: …`; its original sender, room and event ID are kept
+in `org.mnotify.import` in its content. Edits are applied, replies and
+threads point at the imported messages, emotes become text, files are
+uploaded again (archived without files, they link to the originals as long as
+the old server has them). Reactions, other room state and undecryptable
+messages are left out. The room keys go into the account and its
 key backup (`--no-keys` skips them): with them, the new account can read the
 old rooms if it joins them.
 
@@ -286,7 +287,7 @@ does too if it is unique; if several rooms have the name, give the room ID)
 and the room to import it into: `--into` if given, else the one of an
 earlier run, else your room of the same name, else a new one. It shows both
 with their latest messages and asks before it imports (`--yes` does not
-ask).
+ask); it warns if that room has messages already.
 `archive.json` in the archive lists its rooms with their names.
 
 `--room <ROOM_ID>` (repeatable) imports only some rooms of the archive,
