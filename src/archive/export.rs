@@ -3,11 +3,12 @@
 use std::collections::BTreeSet;
 use std::fs::File;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use anyhow::Context;
 use matrix_sdk::deserialized_responses::RawAnySyncOrStrippedState;
 use matrix_sdk::media::{MediaFormat, MediaRequestParameters};
-use matrix_sdk::room::MessagesOptions;
+use matrix_sdk::room::{Messages, MessagesOptions};
 use matrix_sdk::ruma::events::StateEventType;
 use matrix_sdk::ruma::events::room::MediaSource;
 use matrix_sdk::ruma::{OwnedRoomId, RoomId, UInt};
@@ -23,6 +24,11 @@ use crate::terminal::progress;
 
 /// Events per `/messages` request.
 const PAGE_SIZE: u32 = 500;
+
+/// Requests per page before a room is given up. Each retry waits longer and
+/// asks for half as many events: a homeserver that has to backfill a
+/// federated room may time out on a large page but answer a small one.
+const PAGE_ATTEMPTS: u32 = 4;
 
 pub(crate) struct Options {
     /// Only these rooms; all joined rooms if empty.
@@ -47,6 +53,9 @@ pub(crate) struct RoomReport {
     /// The rooms it was upgraded from, newest first; their history is in it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     predecessors: Vec<OwnedRoomId>,
+    /// Why the history has a gap, if the server failed to deliver it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -84,16 +93,35 @@ impl Output for Report {
                 room.events.to_string(),
                 room.undecryptable.to_string(),
                 files,
-                output::yes_no(room.complete).into(),
+                match room.error {
+                    Some(_) => "no (failed)".into(),
+                    None => output::yes_no(room.complete).into(),
+                },
             ]);
         }
-        format!(
+        let mut out = format!(
             "{table}
 {} room keys
 written to {}",
             self.room_keys,
             self.file.display()
-        )
+        );
+        for room in &self.rooms {
+            if let Some(error) = &room.error {
+                out.push_str(&format!(
+                    "\n{} ({}): history incomplete: {error}",
+                    room.name, room.room_id
+                ));
+            }
+        }
+        out
+    }
+}
+
+impl Report {
+    /// Rooms whose history the server failed to deliver in full.
+    pub(crate) fn failed(&self) -> usize {
+        self.rooms.iter().filter(|r| r.error.is_some()).count()
     }
 }
 
@@ -155,7 +183,7 @@ pub(crate) async fn export(client: &Client, opts: &Options) -> anyhow::Result<(A
             download_room_keys(client, room.room_id()).await?;
         }
         key_rooms.insert(room.room_id().to_owned());
-        let (mut events, mut complete) = history(room, opts.limit).await?;
+        let (mut events, mut complete, mut error) = history(room, opts.limit).await;
 
         // The rooms this one was upgraded from, newest first, as far as the
         // account can read them; their history comes before this one's.
@@ -166,7 +194,7 @@ pub(crate) async fn export(client: &Client, opts: &Options) -> anyhow::Result<(A
             if done.contains(&id) {
                 break;
             }
-            if !complete || opts.limit.is_some_and(|l| events.len() >= l) {
+            if opts.limit.is_some_and(|l| events.len() >= l) {
                 // Cut by --limit: the older rooms stay out on purpose.
                 complete = false;
                 done.extend(older_rooms(client, &current));
@@ -190,19 +218,20 @@ pub(crate) async fn export(client: &Client, opts: &Options) -> anyhow::Result<(A
                 warn!("{}: {e:#}", room.room_id());
             }
             let limit = opts.limit.map(|l| l.saturating_sub(events.len()));
-            let (mut older, older_complete) = match history(&old, limit).await {
-                Ok(history) => history,
-                Err(e) => {
-                    warn!(
-                        "{}: cannot export its predecessor {id}: {e:#}",
-                        room.room_id()
-                    );
-                    break;
-                }
-            };
+            let (mut older, older_complete, older_error) = history(&old, limit).await;
+            if older.is_empty()
+                && let Some(e) = older_error
+            {
+                warn!(
+                    "{}: cannot export its predecessor {id}: {e:#}",
+                    room.room_id()
+                );
+                break;
+            }
             older.append(&mut events);
             events = older;
-            complete = older_complete;
+            complete &= older_complete;
+            error = error.or(older_error);
             key_rooms.insert(id.clone());
             done.insert(id);
             predecessors.push(old.clone());
@@ -232,6 +261,7 @@ pub(crate) async fn export(client: &Client, opts: &Options) -> anyhow::Result<(A
                 .iter()
                 .map(|p| p.room_id().to_owned())
                 .collect(),
+            error: error.map(|e| format!("{e:#}")),
         };
         if opts.media {
             for (uri, source) in events.iter().filter_map(media_source) {
@@ -298,6 +328,9 @@ pub(crate) async fn export(client: &Client, opts: &Options) -> anyhow::Result<(A
         let mut summary = format!("{} events", room_report.events);
         if opts.media {
             summary.push_str(&format!(", {} files", room_report.media));
+        }
+        if room_report.error.is_some() {
+            summary.push_str(", history incomplete (see the report)");
         }
         progress(format_args!("    {summary}"));
         report.rooms.push(room_report);
@@ -392,27 +425,36 @@ async fn download_room_keys(client: &Client, room_id: &RoomId) -> anyhow::Result
 }
 
 /// The timeline of `room`, oldest first: everything the account can see, or
-/// the latest `limit` events. Also whether that is everything.
-async fn history(room: &Room, limit: Option<usize>) -> anyhow::Result<(Vec<Value>, bool)> {
+/// the latest `limit` events. Also whether that is everything and, if the
+/// server stopped delivering it, why: the events up to then are kept, so one
+/// room that fails does not cost the whole export.
+async fn history(room: &Room, limit: Option<usize>) -> (Vec<Value>, bool, Option<anyhow::Error>) {
     let mut events = Vec::new();
     let mut from = None;
+    let mut error = None;
     let complete = loop {
         let wanted = match limit {
             Some(limit) if events.len() >= limit => break false,
             Some(limit) => PAGE_SIZE.min(u32::try_from(limit - events.len()).unwrap_or(PAGE_SIZE)),
             None => PAGE_SIZE,
         };
-        let mut options = MessagesOptions::backward();
-        options.from = from.clone();
-        options.limit = UInt::from(wanted);
-        let page = room
-            .messages(options)
-            .await
-            .with_context(|| format!("cannot page through {}", room.room_id()))?;
+        let page = match page(room, from.clone(), wanted).await {
+            Ok(page) => page,
+            Err(e) => {
+                warn!(
+                    "{}: giving up after {} events: {e:#}",
+                    room.room_id(),
+                    events.len()
+                );
+                error = Some(e);
+                break false;
+            }
+        };
         for event in page.chunk {
-            events.push(serde_json::from_str::<Value>(
-                event.into_raw().json().get(),
-            )?);
+            match serde_json::from_str::<Value>(event.into_raw().json().get()) {
+                Ok(event) => events.push(event),
+                Err(e) => warn!("{}: skipping an unreadable event: {e}", room.room_id()),
+            }
         }
         // An empty page is not the end (the server may have filtered out a
         // whole page), only a missing `end` is.
@@ -422,7 +464,35 @@ async fn history(room: &Room, limit: Option<usize>) -> anyhow::Result<(Vec<Value
         }
     };
     events.reverse();
-    Ok((events, complete))
+    (events, complete, error)
+}
+
+/// One page of `room`'s history before `from`, retried with smaller pages.
+async fn page(room: &Room, from: Option<String>, limit: u32) -> anyhow::Result<Messages> {
+    let mut limit = limit;
+    let mut attempt = 1;
+    loop {
+        let mut options = MessagesOptions::backward();
+        options.from = from.clone();
+        options.limit = UInt::from(limit);
+        match room.messages(options).await {
+            Ok(page) => return Ok(page),
+            Err(e) if attempt < PAGE_ATTEMPTS => {
+                limit = (limit / 2).max(1);
+                let wait = Duration::from_secs(2u64.pow(attempt));
+                warn!(
+                    "{}: {e}; retrying in {}s with {limit} events",
+                    room.room_id(),
+                    wait.as_secs()
+                );
+                tokio::time::sleep(wait).await;
+                attempt += 1;
+            }
+            Err(e) => {
+                return Err(e).with_context(|| format!("cannot page through {}", room.room_id()));
+            }
+        }
+    }
 }
 
 /// The room keys of `rooms` this device has (after the key backup download).

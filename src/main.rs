@@ -686,6 +686,14 @@ async fn run(
             archive.write(&file, &passphrase, force)?;
             report.file = file;
             output::print(json, &report)?;
+            let failed = report.failed();
+            if failed > 0 {
+                bail!(
+                    "{} was written, but the history of {failed} rooms is incomplete; \
+                     export them again later with --room",
+                    report.file.display()
+                );
+            }
         }
         Command::Import {
             file,
