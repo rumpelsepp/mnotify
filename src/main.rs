@@ -682,6 +682,7 @@ async fn run(
                 media: !no_media,
             };
             let (archive, mut report) = archive::export::export(client, &opts).await?;
+            terminal::progress(format_args!("Writing {}", file.display()));
             archive.write(&file, &passphrase, force)?;
             report.file = file;
             output::print(json, &report)?;

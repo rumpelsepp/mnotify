@@ -19,6 +19,7 @@ use tracing::{info, warn};
 use super::{Archive, ArchivedRoom, KeyFile, media_source, random_passphrase};
 use crate::client::Client;
 use crate::output::{self, Output};
+use crate::terminal::progress;
 
 /// Events per `/messages` request.
 const PAGE_SIZE: u32 = 500;
@@ -136,10 +137,18 @@ pub(crate) async fn export(client: &Client, opts: &Options) -> anyhow::Result<(A
     // The rooms exported so far, on their own or in a successor, or left out
     // by --limit.
     let mut done: BTreeSet<OwnedRoomId> = BTreeSet::new();
-    for room in &rooms {
+    let total = rooms.len();
+    progress(format_args!("Exporting {total} rooms"));
+    for (i, room) in rooms.iter().enumerate() {
+        let name = room.display_name().await?.to_string();
         if done.contains(room.room_id()) {
+            progress(format_args!(
+                "[{}/{total}] {name}: replaced by a newer room, see there",
+                i + 1
+            ));
             continue;
         }
+        progress(format_args!("[{}/{total}] {name}", i + 1));
         done.insert(room.room_id().to_owned());
         let encrypted = room.latest_encryption_state().await?.is_encrypted();
         if encrypted && backup {
@@ -208,7 +217,7 @@ pub(crate) async fn export(client: &Client, opts: &Options) -> anyhow::Result<(A
 
         let mut room_report = RoomReport {
             room_id: room.room_id().to_owned(),
-            name: room.display_name().await?.to_string(),
+            name,
             events: events.len(),
             undecryptable: events
                 .iter()
@@ -286,10 +295,16 @@ pub(crate) async fn export(client: &Client, opts: &Options) -> anyhow::Result<(A
             predecessors: room_report.predecessors.clone(),
             events,
         });
+        let mut summary = format!("{} events", room_report.events);
+        if opts.media {
+            summary.push_str(&format!(", {} files", room_report.media));
+        }
+        progress(format_args!("    {summary}"));
         report.rooms.push(room_report);
     }
 
     if opts.keys {
+        progress(format_args!("Exporting the room keys"));
         archive.room_keys = export_keys(client, &key_rooms).await?;
         report.room_keys = archive.room_keys.len();
     }

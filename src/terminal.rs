@@ -32,6 +32,14 @@ pub(crate) fn read_passphrase(confirm: bool) -> anyhow::Result<String> {
     Ok(passphrase)
 }
 
+/// A progress line for the person at the terminal, on stderr. Silent when
+/// stderr is no terminal, so scripts and logs only get the result.
+pub(crate) fn progress(line: std::fmt::Arguments) {
+    if io::stderr().is_terminal() {
+        eprintln!("{line}");
+    }
+}
+
 pub(crate) fn read_stdin_to_string() -> io::Result<String> {
     let mut buf = String::new();
     io::stdin().read_to_string(&mut buf)?;
