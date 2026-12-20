@@ -237,7 +237,9 @@ running. The other device shows no prompt by itself; open its session list
 (in Element: Settings > Sessions), select the mnotify session (the device ID
 `mn verify` prints) and choose "Verify". Then compare the emojis on both sides
 and confirm. `mn verify --device <DEVICE_ID>` starts it from this side
-instead.
+instead. Either way, `mn verify` then waits until the other device has shared
+the cross-signing keys and the key-backup key (at most a minute), says so and
+exits; no Ctrl-C needed.
 
 `mn recovery status` reports the current state.
 

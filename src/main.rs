@@ -786,23 +786,37 @@ async fn run(
             let room = client.joined_room(&room.room).await?;
             room.redact(&event_id, reason.as_deref(), None).await?;
         }
+        // Both ways end once the other device has shared the secrets after
+        // the verification; the sync keeps running until then so they arrive.
         Command::Verify { device } => match device {
             Some(device_id) => {
+                let verify = async {
+                    client.verify_device(&device_id).await?;
+                    client.wait_for_secrets().await
+                };
                 tokio::select! {
-                    r = client.verify_device(&device_id) => r?,
+                    r = verify => r?,
                     r = client.sync_forever(Scope::Account, sync_settings.clone()) => r?,
                 }
             }
             None => {
-                client.set_sas_handlers().await?;
+                let mut outcomes = client.set_sas_handlers().await?;
                 let device_id = client.device_id().map(|d| d.as_str()).unwrap_or("?");
                 eprintln!(
                     "Waiting for a verification request. Start it on the other device \
                      by selecting this session ({device_id}) in its session list."
                 );
-                client
-                    .sync_forever(Scope::Account, sync_settings.clone())
-                    .await?;
+                let verify = async {
+                    outcomes
+                        .recv()
+                        .await
+                        .context("the verification handler stopped")??;
+                    client.wait_for_secrets().await
+                };
+                tokio::select! {
+                    r = verify => r?,
+                    r = client.sync_forever(Scope::Account, sync_settings.clone()) => r?,
+                }
             }
         },
         Command::Recovery { action } => match action {

@@ -11,6 +11,7 @@ use matrix_sdk::{
     },
 };
 
+use tokio::sync::mpsc;
 use tracing::warn;
 
 use crate::terminal;
@@ -130,7 +131,11 @@ impl super::Client {
     /// React to verification requests from our own other devices (to-device
     /// SAS). Requests from other users are ignored: under MSC4153 other users
     /// are verified via their cross-signing identity, not device by device.
-    pub(crate) async fn set_sas_handlers(&self) -> anyhow::Result<()> {
+    /// The outcome of each verification arrives on the returned channel.
+    pub(crate) async fn set_sas_handlers(
+        &self,
+    ) -> anyhow::Result<mpsc::UnboundedReceiver<anyhow::Result<()>>> {
+        let (outcomes, receiver) = mpsc::unbounded_channel();
         self.inner.add_event_handler(
             |ev: ToDeviceKeyVerificationRequestEvent, client: MatrixClient| async move {
                 if client.user_id() != Some(&ev.sender) {
@@ -153,24 +158,25 @@ impl super::Client {
         );
 
         self.inner.add_event_handler(
-            |ev: ToDeviceKeyVerificationStartEvent, client: MatrixClient| async move {
-                if client.user_id() != Some(&ev.sender) {
-                    return;
-                }
-                if let Some(Verification::SasV1(sas)) = client
-                    .encryption()
-                    .get_verification(&ev.sender, ev.content.transaction_id.as_str())
-                    .await
-                {
-                    tokio::spawn(async move {
-                        if let Err(e) = sas_verification_handler(sas).await {
-                            eprintln!("{e:#}");
-                        }
-                    });
+            move |ev: ToDeviceKeyVerificationStartEvent, client: MatrixClient| {
+                let outcomes = outcomes.clone();
+                async move {
+                    if client.user_id() != Some(&ev.sender) {
+                        return;
+                    }
+                    if let Some(Verification::SasV1(sas)) = client
+                        .encryption()
+                        .get_verification(&ev.sender, ev.content.transaction_id.as_str())
+                        .await
+                    {
+                        tokio::spawn(async move {
+                            let _ = outcomes.send(sas_verification_handler(sas).await);
+                        });
+                    }
                 }
             },
         );
 
-        Ok(())
+        Ok(receiver)
     }
 }
