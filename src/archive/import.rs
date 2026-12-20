@@ -28,6 +28,7 @@ use super::{Archive, ArchivedRoom, KeyFile, MEDIA_TYPES, content_media, random_p
 use crate::client::room::attachment_config;
 use crate::client::{Client, NewRoom};
 use crate::output::{self, Output};
+use crate::terminal;
 
 /// Where an imported message comes from, in its content.
 const ORIGIN_KEY: &str = "org.mnotify.import";
@@ -421,7 +422,17 @@ pub(crate) async fn import(
 
     let tz = TimeZone::system();
     let mut reports = Vec::new();
-    for room in rooms {
+    let total = rooms.len();
+    terminal::progress(format_args!(
+        "{} {total} rooms",
+        if opts.dry_run {
+            "Checking"
+        } else {
+            "Importing"
+        }
+    ));
+    for (i, room) in rooms.into_iter().enumerate() {
+        terminal::progress(format_args!("[{}/{total}] {}", i + 1, room.display_name));
         let plan = plan(room, &tz);
         let mut report = RoomReport {
             room_id: room.room_id.clone(),
@@ -436,6 +447,17 @@ pub(crate) async fn import(
         };
         let result = import_room(client, &archive, room, plan.messages, opts, &mut report).await;
         report.error = result.err().map(|e| format!("{e:#}"));
+        match &report.error {
+            Some(e) => terminal::progress(format_args!("    failed: {e}")),
+            None if opts.dry_run => terminal::progress(format_args!(
+                "    {} messages, {} posted before",
+                report.messages, report.posted_before
+            )),
+            None => terminal::progress(format_args!(
+                "    {} messages posted, {} before",
+                report.posted, report.posted_before
+            )),
+        }
         reports.push(report);
     }
     Ok(Report {
@@ -443,6 +465,9 @@ pub(crate) async fn import(
         rooms: reports,
     })
 }
+
+/// Posted messages between two progress lines.
+const PROGRESS_EVERY: usize = 100;
 
 async fn import_room(
     client: &Client,
@@ -545,6 +570,13 @@ async fn import_room(
         .with_context(|| format!("cannot post {}", message.source_id))?;
         progress.record(&message.source_id, &event_id)?;
         report.posted += 1;
+        if report.posted.is_multiple_of(PROGRESS_EVERY) {
+            terminal::progress(format_args!(
+                "    {}/{} messages",
+                start + report.posted,
+                report.messages
+            ));
+        }
     }
     info!(
         "{}: {} messages posted into {}",

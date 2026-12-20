@@ -131,6 +131,9 @@ command [goes on](#interrupted-exports).
 encryption and (for group rooms) avatar, and with only you in it; invite others
 afterwards.
 
+On a terminal, `mn import` prints its progress to stderr: each room, and every
+100 posted messages.
+
 - Every message starts with its sender and time, `[2024-05-01 14:03] Bob: …`.
   Its original sender, room and event ID are kept in `org.mnotify.import` in
   its content.
