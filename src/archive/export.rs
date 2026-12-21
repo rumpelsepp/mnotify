@@ -117,6 +117,10 @@ pub(crate) struct RoomReport {
     /// The rooms it was upgraded from, newest first; their history is in it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     predecessors: Vec<OwnedRoomId>,
+    /// The room it was upgraded from that the account cannot read; the
+    /// history before that upgrade is missing.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    missing_predecessors: Vec<OwnedRoomId>,
     /// What the server failed to deliver; empty if nothing is missing.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     errors: Vec<String>,
@@ -172,6 +176,13 @@ written to {}",
             self.file.display()
         );
         for room in &self.rooms {
+            for id in &room.missing_predecessors {
+                out.push_str(&format!(
+                    "\n{} ({}): without the history from before a room upgrade; \
+                     this account cannot read {id}",
+                    room.name, room.room_id
+                ));
+            }
             for error in &room.errors {
                 out.push_str(&format!(
                     "\n{} ({}): incomplete: {error}",
@@ -267,6 +278,7 @@ pub(crate) async fn export(client: &Client, opts: &Options) -> anyhow::Result<(A
         // The rooms this one was upgraded from, newest first, as far as the
         // account can read them; their history comes before this one's.
         let mut predecessors: Vec<Room> = Vec::new();
+        let mut missing_predecessors = Vec::new();
         let mut current = room.clone();
         while let Some(predecessor) = current.predecessor_room() {
             let id = predecessor.room_id;
@@ -285,8 +297,11 @@ pub(crate) async fn export(client: &Client, opts: &Options) -> anyhow::Result<(A
                      this account does not know it",
                     room.room_id()
                 );
+                complete = false;
+                missing_predecessors.push(id);
                 break;
             };
+            let mut keys_error = None;
             if backup
                 && old
                     .latest_encryption_state()
@@ -295,7 +310,7 @@ pub(crate) async fn export(client: &Client, opts: &Options) -> anyhow::Result<(A
                 && let Err(e) = download_room_keys(client, &id).await
             {
                 warn!("{}: {e:#}", room.room_id());
-                errors.push(format!("{e:#}"));
+                keys_error = Some(format!("{e:#}"));
             }
             let limit = opts.limit.map(|l| l.saturating_sub(events.len()));
             let (mut older, older_complete, older_error) = history(&old, limit).await;
@@ -309,11 +324,14 @@ pub(crate) async fn export(client: &Client, opts: &Options) -> anyhow::Result<(A
                     "{}: cannot export its predecessor {id}: {e:#}",
                     room.room_id()
                 );
+                complete = false;
+                missing_predecessors.push(id);
                 break;
             }
             older.append(&mut events);
             events = older;
             complete &= older_complete;
+            errors.extend(keys_error);
             errors.extend(older_error.map(|e| format!("{e:#}")));
             key_rooms.insert(id.clone());
             done.insert(id);
@@ -344,6 +362,7 @@ pub(crate) async fn export(client: &Client, opts: &Options) -> anyhow::Result<(A
                 .iter()
                 .map(|p| p.room_id().to_owned())
                 .collect(),
+            missing_predecessors,
             errors,
         };
         if opts.media {

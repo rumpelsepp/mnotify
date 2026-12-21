@@ -209,6 +209,24 @@ new_messages() {
     assert_equal "$(contents | jq -r '.[5]["org.mnotify.import"].room_id')" "$room"
 }
 
+@test "a replaced room the account cannot read is reported as missing" {
+    old=$room
+    token=$(token_of a1)
+    room=$(client_api "$token" "/rooms/$(jq -rn --arg r "$old" '$r|@uri')/upgrade" \
+        --request POST --data '{"new_version": "10"}' | jq -r .replacement_room)
+    assert_regex "$room" '^!'
+    # The new account only ever was in the new room.
+    client_api "$token" "/rooms/$(jq -rn --arg r "$room" '$r|@uri')/invite" \
+        --request POST --data "{\"user_id\": \"$alice_new\"}" >/dev/null
+    mn_on n1 room join "$room" >/dev/null
+
+    run --separate-stderr mn_on n1 --json export "$archive" --no-media --no-keys <<<"secret"
+    assert_success
+    assert_equal "$(jq -r '.rooms[0].room_id' <<<"$output")" "$room"
+    assert_equal "$(jq -r '.rooms[0].complete' <<<"$output")" false
+    assert_equal "$(jq -r '.rooms[0].missing_predecessors[0]' <<<"$output")" "$old"
+}
+
 @test "an encrypted room is not imported into an unencrypted one" {
     export_archive >/dev/null
     plain=$(mn_on n1 room create --unencrypted)

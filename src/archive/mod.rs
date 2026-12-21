@@ -91,8 +91,9 @@ pub(crate) struct ArchivedRoom {
     /// with their history.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) predecessors: Vec<OwnedRoomId>,
-    /// Whether `events` goes back as far as the account could see, i.e.
-    /// neither `--limit` nor a failing server cut it short.
+    /// Whether `events` holds all the account could see, i.e. neither
+    /// `--limit` nor a failing server cut it short, and no room it was
+    /// upgraded from is missing because the account cannot read it.
     pub(crate) complete: bool,
     /// The timeline, oldest first, decrypted where the keys were there.
     pub(crate) events: Vec<Value>,
