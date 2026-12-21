@@ -3,8 +3,8 @@
     python3 pty_answer.py ANSWER LOG COMMAND...
 
 The output goes to LOG. Once the command asks to confirm the emojis, ANSWER
-("y" or "n") and Enter are typed, and the terminal answers the prompt's
-cursor position query. Exits with the command's exit code.
+("y" or "n") and Enter are typed, or nothing if it is empty, and the terminal
+answers the prompt's cursor position query. Exits with the command's exit code.
 """
 
 import os
@@ -36,7 +36,7 @@ def main() -> int:
             seen += data
             for _ in range(data.count(CURSOR_QUERY)):
                 os.write(fd, b"\x1b[1;1R")
-            if not answered and PROMPT in seen and CURSOR_QUERY in seen.split(PROMPT)[-1]:
+            if answer and not answered and PROMPT in seen and CURSOR_QUERY in seen.split(PROMPT)[-1]:
                 os.write(fd, answer.encode() + b"\r")
                 answered = True
     _, status = os.waitpid(pid, 0)
