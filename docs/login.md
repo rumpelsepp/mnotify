@@ -32,6 +32,21 @@ $ mn login @user:example.org --qr
 signed-in Element, choose "Link new device" / "Sign in with QR code", scan the
 terminal, and type the two-digit check code Element shows back into `mn`.
 
+## Device code (OAuth 2.0 / MAS homeservers)
+
+Without another signed-in device, or if the homeserver does not support QR code
+login:
+
+```
+$ mn login @user:example.org --device-code
+```
+
+`mn` prints a URL and a code. Open the URL in a browser on any device, sign in,
+check that it shows the same code, and approve the login; `mn` waits for it.
+Unlike the QR code login, this does not cross-sign the new device: run
+`mn recovery recover` or `mn verify` afterwards (see
+[Encryption](encryption.md)).
+
 ## SSO / SAML
 
 If your homeserver has an SSO button on the Element login page (enterprise

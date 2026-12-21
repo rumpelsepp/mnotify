@@ -50,10 +50,17 @@ fn send_requires_a_room() {
 
 #[test]
 fn login_methods_are_mutually_exclusive() {
-    mn().args(["login", "@user:example.org", "--qr", "--sso"])
-        .assert()
-        .failure()
-        .stderr(predicate::str::contains("cannot be used with"));
+    for methods in [
+        ["--qr", "--sso"],
+        ["--qr", "--device-code"],
+        ["--device-code", "--sso"],
+    ] {
+        mn().args(["login", "@user:example.org"])
+            .args(methods)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("cannot be used with"));
+    }
 }
 
 #[test]

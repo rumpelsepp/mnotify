@@ -40,6 +40,18 @@ setup() {
     assert [ ! -e "$BATS_TEST_TMPDIR/a1/mnotify/default/meta.json" ]
 }
 
+@test "OAuth logins fail clearly on a homeserver without them" {
+    alice=$(new_user alice)
+    run mn_on a1 login "$alice" --homeserver "$E2E_HOMESERVER" --qr
+    assert_failure
+    assert_output --partial "does not support QR code login"
+
+    run mn_on a1 login "$alice" --homeserver "$E2E_HOMESERVER" --device-code
+    assert_failure
+    assert_output --partial "device code login failed"
+    assert [ ! -e "$BATS_TEST_TMPDIR/a1/mnotify/default/meta.json" ]
+}
+
 @test "a second login is refused per profile, not per state directory" {
     alice=$(new_user alice)
     bob=$(new_user bob)

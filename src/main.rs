@@ -102,8 +102,13 @@ enum Command {
         user_id: OwnedUserId,
 
         /// Log in via the OAuth 2.0 device grant: `mn` shows a QR code to scan
-        #[arg(long, conflicts_with = "sso")]
+        #[arg(long, conflicts_with_all = ["sso", "device_code"])]
         qr: bool,
+
+        /// Log in via the OAuth 2.0 device grant: open a URL in any browser
+        /// and approve the login there
+        #[arg(long, conflicts_with = "sso")]
+        device_code: bool,
 
         /// Log in via the homeserver's SSO flow (e.g. SAML) in a browser
         #[arg(long)]
@@ -564,6 +569,7 @@ async fn run(
             user_id,
             device_name,
             qr,
+            device_code,
             sso,
             idp,
             ..
@@ -579,6 +585,11 @@ async fn run(
                     .context("SSO login failed")?;
             } else if qr {
                 client.login_qr().await.context("QR login failed")?;
+            } else if device_code {
+                client
+                    .login_device_code()
+                    .await
+                    .context("device code login failed")?;
             } else {
                 let password = terminal::read_password()?;
                 client

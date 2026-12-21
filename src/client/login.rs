@@ -63,6 +63,15 @@ impl super::Client {
     pub(crate) async fn login_qr(&self) -> anyhow::Result<()> {
         let registration = client_metadata().into();
         let oauth = self.inner.oauth();
+        let support = oauth
+            .check_qr_login_support()
+            .await
+            .context("could not ask the homeserver whether it supports QR code login")?;
+        anyhow::ensure!(
+            support.can_generate(),
+            "the homeserver does not support QR code login; try --device-code, or log in \
+             with a password or --sso"
+        );
         let login = oauth.login_with_qr_code(Some(&registration)).generate();
 
         let mut progress = login.subscribe_to_progress();
@@ -100,6 +109,29 @@ impl super::Client {
         task.abort();
         result?;
 
+        self.persist_session()
+    }
+
+    /// Log in via the OAuth 2.0 device grant (RFC 8628): open the printed URL
+    /// in any browser and approve the login there. Unlike `login_qr`, this
+    /// needs no other signed-in device, but does not hand over the
+    /// cross-signing keys either.
+    pub(crate) async fn login_device_code(&self) -> anyhow::Result<()> {
+        let login = self
+            .inner
+            .oauth()
+            .login_with_device_code(None, Some(client_metadata().into()), None)
+            .await?;
+        let url = login
+            .verification_uri_complete()
+            .unwrap_or_else(|| login.verification_uri());
+        eprintln!(
+            "Open this URL in a browser on any device and sign in:\n\n    {url}\n\n\
+             Code: {}\n\nWaiting for the approval (valid for {} minutes)...",
+            login.user_code(),
+            login.expires_in().as_secs() / 60,
+        );
+        login.finish().await?;
         self.persist_session()
     }
 
