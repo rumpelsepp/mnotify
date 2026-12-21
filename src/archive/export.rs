@@ -90,6 +90,10 @@ impl PageSize {
     }
 }
 
+/// How long the room keys of one room may take, including their import; for
+/// repeated errors the SDK alone would take up to 15 minutes.
+const KEYS_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+
 pub(crate) struct Options {
     /// Only these rooms; all joined rooms if empty.
     pub(crate) rooms: Vec<OwnedRoomId>,
@@ -512,12 +516,16 @@ async fn members_of(room: &Room, errors: &mut Vec<String>) -> Vec<RoomMember> {
 }
 
 async fn download_room_keys(client: &Client, room_id: &RoomId) -> anyhow::Result<()> {
-    client
-        .encryption()
-        .backups()
-        .download_room_keys_for_room(room_id)
-        .await
-        .with_context(|| format!("cannot download the room keys of {room_id}"))
+    let backups = client.encryption().backups();
+    let download = backups.download_room_keys_for_room(room_id);
+    match tokio::time::timeout(KEYS_TIMEOUT, download).await {
+        Ok(result) => result.map_err(anyhow::Error::from),
+        Err(_) => Err(anyhow::anyhow!(
+            "not done within {} minutes",
+            KEYS_TIMEOUT.as_secs() / 60
+        )),
+    }
+    .with_context(|| format!("cannot download the room keys of {room_id}"))
 }
 
 /// The timeline of `room`, oldest first: everything the account can see, or
