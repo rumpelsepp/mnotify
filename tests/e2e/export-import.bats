@@ -107,6 +107,130 @@ new_messages() {
     assert_success
 }
 
+@test "--update adds what is new, and the import goes on from there" {
+    run export_archive --update
+    assert_failure
+    assert_output --partial "does not exist"
+
+    export_archive >/dev/null
+    import_archive
+    assert_success
+
+    mn_on b1 send --room "$room" "six" >/dev/null
+    printf 'more\n' >"$BATS_TEST_TMPDIR/more.log"
+    mn_on a1 send --room "$room" --attachment "$BATS_TEST_TMPDIR/more.log" >/dev/null
+    run --separate-stderr export_archive --update
+    assert_success
+    assert_equal "$(jq -r '.rooms[0].new_events' <<<"$output")" 2
+    assert_equal "$(jq -r '.rooms[0].media' <<<"$output")" 1
+    assert_equal "$(jq -r '.rooms[0].complete' <<<"$output")" true
+    assert_equal "$(jq -r '.rooms[0].undecryptable' <<<"$output")" 0
+
+    import_archive
+    assert_success
+    assert_equal "$(jq -r '.rooms[0].posted_before' <<<"$output")" 5
+    assert_equal "$(jq -r '.rooms[0].posted' <<<"$output")" 2
+    new_messages "$(jq -r '.rooms[0].target_room_id' <<<"$output")"
+    assert_regex "$(contents | jq -r '.[5].body')" "\] bob-[^:]*: six$"
+
+    # Nothing new; a link to the archive stays one.
+    ln -s "$archive" "$BATS_TEST_TMPDIR/link.age"
+    run --separate-stderr mn_on a1 --json export "$BATS_TEST_TMPDIR/link.age" --update <<<"secret"
+    assert_success
+    assert_equal "$(jq -r '.rooms[0].new_events' <<<"$output")" 0
+    assert [ -L "$BATS_TEST_TMPDIR/link.age" ]
+
+    run mn_on a1 export "$archive" --update <<<"wrong"
+    assert_failure
+    assert_output --partial "wrong passphrase"
+    run mn_on n1 export "$archive" --update <<<"secret"
+    assert_failure
+    assert_output --partial "the archive is from $alice"
+}
+
+@test "--update drops messages deleted since, with their files" {
+    export_archive >/dev/null
+    run --separate-stderr mn_on a1 --json messages --room "$room" --limit 100
+    assert_success
+    file=$(jq -r '[.[] | select(.type == "m.room.message")][4].event_id' <<<"$output")
+    mn_on a1 redact --room "$room" --event-id "$file" >/dev/null
+    mn_on b1 redact --room "$room" --event-id "$first" >/dev/null
+
+    run --separate-stderr export_archive --update
+    assert_success
+    assert_equal "$(jq -r '.rooms[0].media' <<<"$output")" 0
+    import_archive
+    assert_success
+    assert_equal "$(jq -r '.rooms[0].posted' <<<"$output")" 3
+}
+
+@test "--update completes a room cut by --limit" {
+    export_archive --limit 2 >/dev/null
+    run --separate-stderr export_archive --update
+    assert_success
+    assert_equal "$(jq -r '.rooms[0].complete' <<<"$output")" true
+    import_archive
+    assert_success
+    assert_equal "$(jq -r '.rooms[0].posted' <<<"$output")" 5
+}
+
+@test "--update keeps rooms the account has left or that --room leaves out" {
+    other=$(mn_on a1 room create --name other)
+    mn_on a1 send --room "$other" "elsewhere" >/dev/null
+    export_archive --no-media >/dev/null
+
+    run --separate-stderr export_archive --update --room "$other"
+    assert_success
+    assert_equal "$(jq -r '.rooms | length' <<<"$output")" 1
+    assert_equal "$(jq -r '.kept_rooms[0].room_id' <<<"$output")" "$room"
+
+    client_api "$(token_of a1)" "/rooms/$(jq -rn --arg r "$room" '$r|@uri')/leave" \
+        --request POST --data '{}' >/dev/null
+    # This device may still take itself for a member.
+    run --separate-stderr export_archive --update
+    assert_success
+    # A new one does not know the room.
+    login a2 "$alice"
+    run --separate-stderr mn_on a2 --json export "$archive" --update <<<"secret"
+    assert_success
+    assert_equal "$(jq -r '.kept_rooms[0].room_id' <<<"$output")" "$room"
+    import_archive
+    assert_success
+    assert_equal "$(jq --arg r "$room" '.rooms[] | select(.room_id == $r) | .posted' <<<"$output")" 5
+}
+
+@test "--update takes an archived room along into the one that replaced it" {
+    old=$room
+    export_archive --no-media >/dev/null
+    import_archive
+    assert_success
+    target=$(jq -r '.rooms[0].target_room_id' <<<"$output")
+    token=$(token_of a1)
+    room=$(client_api "$token" "/rooms/$(jq -rn --arg r "$old" '$r|@uri')/upgrade" \
+        --request POST --data '{"new_version": "10"}' | jq -r .replacement_room)
+    # The archive has the old room even if the account does not any more.
+    for action in leave forget; do
+        client_api "$token" "/rooms/$(jq -rn --arg r "$old" '$r|@uri')/$action" \
+            --request POST --data '{}' >/dev/null
+    done
+
+    login a2 "$alice"
+    run --separate-stderr mn_on a2 --json export "$archive" --update --no-media <<<"secret"
+    assert_success
+    assert_equal "$(jq -r '.rooms | length' <<<"$output")" 1
+    assert_equal "$(jq -r '.rooms[0].predecessors[0]' <<<"$output")" "$old"
+    assert_equal "$(jq -r '.rooms[0].complete' <<<"$output")" true
+    assert_equal "$(jq -r '.kept_rooms | length' <<<"$output")" 0
+
+    # The import goes on in the same room; nothing is posted twice.
+    import_archive
+    assert_success
+    assert_equal "$(jq -r '.rooms[0].room_id' <<<"$output")" "$room"
+    assert_equal "$(jq -r '.rooms[0].target_room_id' <<<"$output")" "$target"
+    assert_equal "$(jq -r '.rooms[0].posted_before' <<<"$output")" 5
+    assert_equal "$(jq -r '.rooms[0].posted' <<<"$output")" 0
+}
+
 @test "a second run posts nothing twice, --restart starts over" {
     export_archive >/dev/null
     import_archive

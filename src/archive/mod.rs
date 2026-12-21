@@ -24,6 +24,7 @@ use crate::client::Client;
 
 pub(crate) mod export;
 pub(crate) mod import;
+mod update;
 
 const FORMAT: &str = "mnotify-archive";
 const VERSION: u32 = 1;
@@ -39,7 +40,7 @@ pub(crate) struct Archive {
     version: u32,
     /// The account the archive was exported from.
     pub(crate) user_id: OwnedUserId,
-    /// When it was exported (RFC 3339).
+    /// When it was exported or last updated (RFC 3339).
     pub(crate) exported_at: String,
     #[serde(skip)]
     pub(crate) rooms: Vec<ArchivedRoom>,
@@ -327,6 +328,12 @@ impl Drop for KeyFile {
 fn random_passphrase() -> String {
     use rand::distr::{Alphanumeric, SampleString};
     Alphanumeric.sample_string(&mut rand::rng(), 32)
+}
+
+/// Whether `event` is encrypted and its room key was missing. Without a
+/// ciphertext, it is a redacted event.
+fn is_undecryptable(event: &Value) -> bool {
+    event["type"] == "m.room.encrypted" && event["content"]["ciphertext"].is_string()
 }
 
 /// The `msgtype`s of `m.room.message` that carry a file.

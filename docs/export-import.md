@@ -32,6 +32,7 @@ can be unpacked without `mn`, see [the archive format](archive-format.md).
 | `--no-media` | Leave out the files |
 | `--no-keys` | Leave out the room keys |
 | `--force` | Replace an existing file |
+| `--update` | Add what is new to an existing archive, see [below](#updating-an-archive) |
 
 The files are held in memory until the archive is written; with a lot of large
 files, export without them. On a terminal, `mn export` prints its progress to
@@ -52,8 +53,36 @@ If the homeserver fails to deliver a room's history (e.g. it times out
 backfilling a large federated room), `mn` retries with smaller pages, then
 keeps what it got and goes on with the next room; the same goes for a room's
 keys and its member list. Finally it names the incomplete rooms and exits
-non-zero. Export those again later with `--room`, and import them with
+non-zero. Complete them later with `--update`, and import them with
 `--restart` if you imported the incomplete ones.
+
+### Updating an archive
+
+`mn export --update <file>` adds to an archive what is new since, instead of
+fetching the whole history again:
+
+```
+$ mn export --update mn-export-alice_….tar.zst.age    # asks for its passphrase
+```
+
+- Rooms that are not in the archive yet are exported in full, and rooms that are
+  incomplete in it are completed, also those cut by `--limit`. Files and room
+  keys that were missing are tried again.
+- Names, topics and members are brought up to date. Messages deleted since are
+  removed from the archive, with their files.
+- What the account can no longer read stays, e.g. rooms it has left; so do the
+  rooms that `--room` leaves out. The report names the rooms kept as they were.
+- If the server fails before it has delivered everything new in a room, the
+  archive keeps the room's previous history. The next update tries again.
+- Events that reached the homeserver late, e.g. from another one that was
+  offline, are only noticed among the latest 200 or so events the archive has of
+  a room. To be sure to get older ones, make a new export.
+
+The new archive replaces the old one only once it is written completely. If
+`mn` is interrupted before, the old one stays as it was; a
+`….tmp.<random letters>` file may be left next to it and can be deleted.
+`mn import` of the updated archive continues where the last import stopped, see
+[Resuming](#resuming).
 
 ## Import
 
@@ -103,8 +132,9 @@ before it imports.
 What was posted is kept per room in
 `$XDG_STATE_HOME/mnotify/<profile>/<user>/import/<room ID>.jsonl`. A second run
 continues after the last posted message, in the same room; older messages it
-never posted (e.g. after `--limit`) stay out. A room that was upgraded since goes
-on in the room its predecessor was imported into.
+never posted stay out, e.g. after `--limit`, or if they were undecryptable or
+missing until the archive was updated; `--restart` posts everything. A room that
+was upgraded since goes on in the room its predecessor was imported into.
 
 ### Rate limits
 

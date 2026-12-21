@@ -66,7 +66,7 @@ All JSON is UTF-8. Fields marked *optional* are left out if they are empty.
 | `format` | Always `mnotify-archive` |
 | `version` | The version of this format, see [below](#versions) |
 | `user_id` | The account that was exported |
-| `exported_at` | Start of the export, RFC 3339 in UTC |
+| `exported_at` | Start of the export or of the last update (`mn export --update`), RFC 3339 in UTC |
 | `rooms` | An index, to look into an archive without reading every room: `events` is their number, `file` the path in the tar, the rest is as in the room's file. The import does not use it. |
 
 ### `rooms/<room ID>.json`
@@ -100,6 +100,10 @@ are not applied; they are events of their own.
 - Events the account **could not decrypt** stay as they are: type
   `m.room.encrypted` with a `ciphertext` in the content. Without one, it is a
   redacted event.
+- Messages deleted after they were archived have an empty `content` once the
+  archive is updated, with the redaction in `unsigned.redacted_because`. They
+  keep their decrypted `type`. An update also removes `m.relations` (copies of
+  related events) from `unsigned`.
 - Events that are not valid JSON are left out; only `mn export` warns about them.
 - `room_id` tells the events of a predecessor from the room's own.
 

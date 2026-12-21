@@ -151,6 +151,11 @@ enum Command {
         /// Replace an existing file
         #[arg(short, long)]
         force: bool,
+
+        /// Add what is new to the existing archive FILE, instead of exporting
+        /// everything again; also retries what was incomplete
+        #[arg(short, long, requires = "file", conflicts_with_all = ["force", "limit"])]
+        update: bool,
     },
     /// Post the messages of an archive from `mn export` as yourself, each
     /// with its sender and time, into a new room per archived room (or
@@ -665,19 +670,37 @@ async fn run(
             no_keys,
             no_media,
             force,
+            update,
         } => {
             let user_id = client.user_id().context("not logged in")?;
-            let file = match file {
+            let mut file = match file {
                 Some(file) if !file.is_dir() => file,
                 dir => dir
                     .unwrap_or_default()
                     .join(archive::file_name(user_id, &jiff::ZonedDateTime::now())),
             };
             // Before the export, which can take long.
-            if !force && file.exists() {
-                bail!("{} exists; pass --force to replace it", file.display());
+            if update {
+                anyhow::ensure!(
+                    file.is_file(),
+                    "{} does not exist; export without --update first",
+                    file.display()
+                );
+                // Replace the archive, not a link to it.
+                file = file.canonicalize()?;
+            } else if !force && file.exists() {
+                bail!(
+                    "{} exists; pass --update to add what is new, or --force to replace it",
+                    file.display()
+                );
             }
-            let passphrase = terminal::read_passphrase(true)?;
+            let passphrase = terminal::read_passphrase(!update)?;
+            let old = if update {
+                terminal::progress(format_args!("Reading {}", file.display()));
+                Some(archive::Archive::read(&file, &passphrase)?)
+            } else {
+                None
+            };
             let mut rooms = Vec::new();
             for r in &room {
                 rooms.push(client.resolve_room_id(r).await?);
@@ -688,16 +711,16 @@ async fn run(
                 keys: !no_keys,
                 media: !no_media,
             };
-            let (archive, mut report) = archive::export::export(client, &opts).await?;
+            let (archive, mut report) = archive::export::export(client, &opts, old).await?;
             terminal::progress(format_args!("Writing {}", file.display()));
-            archive.write(&file, &passphrase, force)?;
+            archive.write(&file, &passphrase, force || update)?;
             report.file = file;
             output::print(json, &report)?;
             let failed = report.failed();
             if failed > 0 {
                 bail!(
                     "{} was written, but {failed} rooms are incomplete; \
-                     export them again later with --room",
+                     complete them later with --update",
                     report.file.display()
                 );
             }

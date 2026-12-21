@@ -12,13 +12,16 @@ use matrix_sdk::room::{Messages, MessagesOptions, RoomMember};
 use matrix_sdk::ruma::api::error::ErrorKind;
 use matrix_sdk::ruma::events::StateEventType;
 use matrix_sdk::ruma::events::room::MediaSource;
+use matrix_sdk::ruma::events::room::encrypted::OriginalSyncRoomEncryptedEvent;
+use matrix_sdk::ruma::serde::Raw;
 use matrix_sdk::ruma::{OwnedRoomId, RoomId, UInt};
 use matrix_sdk::{Room, RoomMemberships, RoomState};
 use serde::Serialize;
 use serde_json::Value;
 use tracing::{info, warn};
 
-use super::{Archive, ArchivedRoom, KeyFile, media_source, random_passphrase};
+use super::update::{self, Known, KnownHistory};
+use super::{Archive, ArchivedRoom, KeyFile, is_undecryptable, media_source, random_passphrase};
 use crate::client::Client;
 use crate::output::{self, Output};
 use crate::terminal::progress;
@@ -108,8 +111,12 @@ pub(crate) struct RoomReport {
     room_id: OwnedRoomId,
     name: String,
     events: usize,
+    /// How many of them the archive did not have before the update.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    new_events: Option<usize>,
     /// Encrypted events whose room key the account does not have.
     undecryptable: usize,
+    /// Files downloaded, i.e. for an update without those the archive had.
     media: usize,
     /// Files that could not be downloaded; the import links to the original.
     media_failed: usize,
@@ -137,6 +144,16 @@ pub(crate) struct Report {
     pub(crate) file: PathBuf,
     room_keys: usize,
     rooms: Vec<RoomReport>,
+    /// The rooms an update left in the archive as they were: not selected,
+    /// or the account is not in them any more.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kept_rooms: Option<Vec<KeptRoom>>,
+}
+
+#[derive(Serialize)]
+struct KeptRoom {
+    room_id: OwnedRoomId,
+    name: String,
 }
 
 impl Output for Report {
@@ -160,10 +177,14 @@ impl Output for Report {
                 1 => format!("{} (+1 earlier room)", room.name),
                 n => format!("{} (+{n} earlier rooms)", room.name),
             };
+            let events = match room.new_events {
+                None => room.events.to_string(),
+                Some(new) => format!("{} ({new} new)", room.events),
+            };
             table.add_row(vec![
                 name,
                 room.room_id.to_string(),
-                room.events.to_string(),
+                events,
                 room.undecryptable.to_string(),
                 files,
                 if room.errors.is_empty() {
@@ -180,6 +201,12 @@ written to {}",
             self.room_keys,
             self.file.display()
         );
+        for room in self.kept_rooms.iter().flatten() {
+            out.push_str(&format!(
+                "\n{} ({}): not updated, kept as it was",
+                room.name, room.room_id
+            ));
+        }
         for room in &self.rooms {
             for id in &room.missing_predecessors {
                 out.push_str(&format!(
@@ -213,9 +240,21 @@ impl Report {
     }
 }
 
-/// Export the rooms of `client`, which must be caught up on all rooms.
-pub(crate) async fn export(client: &Client, opts: &Options) -> anyhow::Result<(Archive, Report)> {
+/// Export the rooms of `client`, which must be caught up on all rooms. With
+/// an `old` archive of the account, only what is missing there is fetched.
+pub(crate) async fn export(
+    client: &Client,
+    opts: &Options,
+    old: Option<Archive>,
+) -> anyhow::Result<(Archive, Report)> {
     let user_id = client.user_id().context("not logged in")?.to_owned();
+    if let Some(old) = &old {
+        anyhow::ensure!(
+            old.user_id == user_id,
+            "the archive is from {}, not from {user_id}",
+            old.user_id
+        );
+    }
     let mut rooms: Vec<Room> = if opts.rooms.is_empty() {
         client.joined_rooms()
     } else {
@@ -242,17 +281,31 @@ pub(crate) async fn export(client: &Client, opts: &Options) -> anyhow::Result<(A
         );
     }
 
+    let updating = old.is_some();
     let mut archive = Archive::new(user_id);
+    let mut known = Known::default();
+    if let Some(old) = old {
+        known = Known::new(old.rooms);
+        archive.media = old.media;
+        archive.room_keys = old.room_keys;
+    }
     let mut report = Report {
         file: PathBuf::new(),
         room_keys: 0,
         rooms: Vec::new(),
+        kept_rooms: None,
     };
     // The rooms whose room keys go into the archive.
     let mut key_rooms = BTreeSet::new();
     // The rooms exported so far and in which one their history is: their own
     // or a successor.
     let mut history_in: BTreeMap<OwnedRoomId, OwnedRoomId> = BTreeMap::new();
+    // The rooms this update does not touch keep the history they took along.
+    for kept in known.others(&ids) {
+        for id in &kept.predecessors {
+            history_in.insert(id.clone(), kept.room_id.clone());
+        }
+    }
     // Older rooms not exported on their own, as --limit cut their successor.
     let mut left_out: BTreeSet<OwnedRoomId> = BTreeSet::new();
     let total = rooms.len();
@@ -286,18 +339,32 @@ pub(crate) async fn export(client: &Client, opts: &Options) -> anyhow::Result<(A
             errors.push(format!("{e:#}"));
         }
         key_rooms.insert(room.room_id().to_owned());
-        let (mut events, mut complete, error) = history(room, opts.limit).await;
+        // How many events the archive had.
+        let archived = known.take(room.room_id()).unwrap_or_default();
+        let mut known_events = archived.events.len();
+        // The archive may know rooms the account has forgotten.
+        let mut archived_predecessor = archived.predecessor.clone();
+        let (mut events, mut complete, error) = history(room, opts.limit, archived).await;
         errors.extend(error.map(|e| format!("{e:#}")));
 
         // The rooms this one was upgraded from, newest first, as far as the
         // account can read them; their history comes before this one's.
-        let mut predecessors: Vec<Room> = Vec::new();
+        let mut predecessors: Vec<OwnedRoomId> = Vec::new();
+        // Those of them the account still knows.
+        let mut old_rooms: Vec<Room> = Vec::new();
         let mut missing_predecessors = Vec::new();
         let mut earlier_history_in = None;
-        let mut current = room.clone();
-        while let Some(predecessor) = current.predecessor_room() {
-            let id = predecessor.room_id;
-            if let Some(holder) = history_in.get(&id) {
+        let mut current = Some(room.clone());
+        while let Some(id) = current
+            .as_ref()
+            .and_then(|r| r.predecessor_room())
+            .map(|p| p.room_id)
+            .or_else(|| archived_predecessor.take())
+        {
+            // If a room that has become part of this one had it, it moves along.
+            if let Some(holder) = history_in.get(&id)
+                && !predecessors.contains(holder)
+            {
                 // Else a loop: this room has it all.
                 if holder != room.room_id() {
                     complete = false;
@@ -308,10 +375,22 @@ pub(crate) async fn export(client: &Client, opts: &Options) -> anyhow::Result<(A
             if opts.limit.is_some_and(|l| events.len() >= l) {
                 // Cut by --limit: the older rooms stay out on purpose.
                 complete = false;
-                left_out.extend(older_rooms(client, &current));
+                left_out.extend(current.iter().flat_map(|r| older_rooms(client, r)));
                 break;
             }
+            let mut archived = known.take(&id).unwrap_or_default();
+            known_events += archived.events.len();
+            archived_predecessor = archived.predecessor.take();
             let Some(old) = client.get_room(&id) else {
+                if !archived.events.is_empty() {
+                    archived.events.append(&mut events);
+                    events = archived.events;
+                    complete &= archived.whole;
+                    history_in.insert(id.clone(), room.room_id().to_owned());
+                    predecessors.push(id);
+                    current = None;
+                    continue;
+                }
                 warn!(
                     "{}: cannot export its predecessor {id}, from before a room upgrade; \
                      this account does not know it",
@@ -333,7 +412,7 @@ pub(crate) async fn export(client: &Client, opts: &Options) -> anyhow::Result<(A
                 keys_error = Some(format!("{e:#}"));
             }
             let limit = opts.limit.map(|l| l.saturating_sub(events.len()));
-            let (mut older, older_complete, older_error) = history(&old, limit).await;
+            let (mut older, older_complete, older_error) = history(&old, limit, archived).await;
             if older.is_empty()
                 && let Some(e) = &older_error
                 && is_forbidden(e)
@@ -354,9 +433,10 @@ pub(crate) async fn export(client: &Client, opts: &Options) -> anyhow::Result<(A
             errors.extend(keys_error);
             errors.extend(older_error.map(|e| format!("{e:#}")));
             key_rooms.insert(id.clone());
-            history_in.insert(id, room.room_id().to_owned());
-            predecessors.push(old.clone());
-            current = old;
+            history_in.insert(id.clone(), room.room_id().to_owned());
+            predecessors.push(id);
+            old_rooms.push(old.clone());
+            current = Some(old);
         }
         info!(
             "{}: {} events, {} predecessors",
@@ -369,19 +449,12 @@ pub(crate) async fn export(client: &Client, opts: &Options) -> anyhow::Result<(A
             room_id: room.room_id().to_owned(),
             name,
             events: events.len(),
-            undecryptable: events
-                .iter()
-                .filter(|e| {
-                    e["type"] == "m.room.encrypted" && e["content"]["ciphertext"].is_string()
-                })
-                .count(),
+            new_events: updating.then(|| events.len().saturating_sub(known_events)),
+            undecryptable: events.iter().filter(|e| is_undecryptable(e)).count(),
             media: 0,
             media_failed: 0,
             complete,
-            predecessors: predecessors
-                .iter()
-                .map(|p| p.room_id().to_owned())
-                .collect(),
+            predecessors,
             missing_predecessors,
             earlier_history_in,
             errors,
@@ -412,7 +485,16 @@ pub(crate) async fn export(client: &Client, opts: &Options) -> anyhow::Result<(A
         let avatar = if is_direct {
             None
         } else {
-            avatar(client, &mut archive, room, opts.media, &mut room_report).await
+            let old = known.room(room.room_id()).and_then(|r| r.avatar.clone());
+            avatar(
+                client,
+                &mut archive,
+                room,
+                opts.media,
+                old,
+                &mut room_report,
+            )
+            .await
         };
 
         // Newest first, so a current display name wins over an older one.
@@ -424,12 +506,20 @@ pub(crate) async fn export(client: &Client, opts: &Options) -> anyhow::Result<(A
                 member.display_name().map(ToOwned::to_owned),
             );
         }
-        for r in &predecessors {
+        for r in &old_rooms {
             let old_members = members_of(r, &mut room_report.errors).await;
             for member in old_members {
                 members
                     .entry(member.user_id().to_string())
                     .or_insert_with(|| member.display_name().map(ToOwned::to_owned));
+            }
+        }
+        // Those the server does not name any more.
+        for id in std::iter::once(&room_report.room_id).chain(&room_report.predecessors) {
+            for (user_id, name) in known.room(id).iter().flat_map(|r| &r.members) {
+                members
+                    .entry(user_id.clone())
+                    .or_insert_with(|| name.clone());
             }
         }
         archive.rooms.push(ArchivedRoom {
@@ -447,6 +537,9 @@ pub(crate) async fn export(client: &Client, opts: &Options) -> anyhow::Result<(A
             events,
         });
         let mut summary = format!("{} events", room_report.events);
+        if let Some(new) = room_report.new_events {
+            summary.push_str(&format!(" ({new} new)"));
+        }
         if opts.media {
             summary.push_str(&format!(", {} files", room_report.media));
         }
@@ -459,20 +552,38 @@ pub(crate) async fn export(client: &Client, opts: &Options) -> anyhow::Result<(A
 
     if opts.keys {
         progress(format_args!("Exporting the room keys"));
-        archive.room_keys = export_keys(client, &key_rooms).await?;
-        report.room_keys = archive.room_keys.len();
+        let keys = export_keys(client, &key_rooms).await?;
+        archive.room_keys = update::merge_keys(archive.room_keys, keys);
+    }
+    report.room_keys = archive.room_keys.len();
+
+    if updating {
+        let kept = known.into_rest(|id| history_in.contains_key(id));
+        report.kept_rooms = Some(
+            kept.iter()
+                .map(|r| KeptRoom {
+                    room_id: r.room_id.clone(),
+                    name: r.display_name.clone(),
+                })
+                .collect(),
+        );
+        archive.rooms.extend(kept);
+        // Without the files of deleted messages and former avatars.
+        let uris = update::media_uris(&archive.rooms);
+        archive.media.retain(|uri, _| uris.contains(uri));
     }
     Ok((archive, report))
 }
 
 /// The `m.room.avatar` content of `room`, if it has an avatar; with `media`,
-/// its file goes into the archive (and counts in `report`). A failure only
-/// costs the avatar.
+/// its file goes into the archive (and counts in `report`). If the server
+/// does not deliver it, it is the `old` one from the archive to update.
 async fn avatar(
     client: &Client,
     archive: &mut Archive,
     room: &Room,
     media: bool,
+    old: Option<Value>,
     report: &mut RoomReport,
 ) -> Option<Value> {
     let state = match room.get_state_event(StateEventType::RoomAvatar, "").await {
@@ -480,7 +591,7 @@ async fn avatar(
         Ok(_) => return None,
         Err(e) => {
             warn!("cannot read the avatar of {}: {e}", room.room_id());
-            return None;
+            return old;
         }
     };
     let content = serde_json::from_str::<Value>(state.json().get()).ok()?["content"].take();
@@ -573,7 +684,17 @@ async fn download_room_keys(client: &Client, room_id: &RoomId) -> anyhow::Result
 /// the latest `limit` events. Also whether that is everything and, if the
 /// server stopped delivering it, why: the events up to then are kept, so one
 /// room that fails does not cost the whole export.
-async fn history(room: &Room, limit: Option<usize>) -> (Vec<Value>, bool, Option<anyhow::Error>) {
+///
+/// With `known` events from an archive, it only goes back a bit into those,
+/// unless they are not the whole history themselves; see
+/// `KnownHistory::combine` for what happens if it does not get there.
+async fn history(
+    room: &Room,
+    limit: Option<usize>,
+    known: KnownHistory,
+) -> (Vec<Value>, bool, Option<anyhow::Error>) {
+    let known_ids = update::event_ids(&known.events);
+    let mut seen = 0;
     let mut events = Vec::new();
     let mut from = None;
     let mut error = None;
@@ -604,9 +725,20 @@ async fn history(room: &Room, limit: Option<usize>) -> (Vec<Value>, bool, Option
         };
         for event in page.chunk {
             match serde_json::from_str::<Value>(event.into_raw().json().get()) {
-                Ok(event) => events.push(event),
+                Ok(event) => {
+                    if event["event_id"]
+                        .as_str()
+                        .is_some_and(|id| known_ids.contains(id))
+                    {
+                        seen += 1;
+                    }
+                    events.push(event);
+                }
                 Err(e) => warn!("{}: skipping an unreadable event: {e}", room.room_id()),
             }
+        }
+        if known.reached(seen) {
+            break true;
         }
         // An empty page is not the end (the server may have filtered out a
         // whole page), only a missing `end` is.
@@ -616,7 +748,26 @@ async fn history(room: &Room, limit: Option<usize>) -> (Vec<Value>, bool, Option
         }
     };
     events.reverse();
+    let updating = !known.events.is_empty();
+    let forbidden = error.as_ref().is_some_and(is_forbidden);
+    let (mut events, complete, error) = known.combine(events, complete, error, forbidden);
+    if !updating {
+        return (events, complete, error);
+    }
+    // The key may have turned up since, e.g. in the key backup.
+    for event in events.iter_mut().filter(|e| is_undecryptable(e)) {
+        if let Some(decrypted) = decrypt(room, event).await {
+            *event = decrypted;
+        }
+    }
     (events, complete, error)
+}
+
+/// `event` of `room` decrypted, if its room key is there.
+async fn decrypt(room: &Room, event: &Value) -> Option<Value> {
+    let raw = Raw::<OriginalSyncRoomEncryptedEvent>::from_json_string(event.to_string()).ok()?;
+    let decrypted = room.decrypt_event(&raw, None).await.ok()?;
+    serde_json::from_str(decrypted.into_raw().json().get()).ok()
 }
 
 /// One page of `room`'s history before `from`, retried with smaller pages.
