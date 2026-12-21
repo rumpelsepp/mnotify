@@ -27,10 +27,9 @@ mime_guess = "2.0.5"
 qrcode = { version = "0.15.0", default-features = false, features = ["std"] }
 rand = "0.10.3"
 cli-prompts = "0.1.1"
-# Must be the version cli-prompts uses: it resets the raw mode set there.
-crossterm = "0.23.2"
 comfy-table = "8.0.1"
 rpassword = "7.2.0"
+rustix = { version = "1.1.6", features = ["termios"] }
 serde = { version = "1.0.152", features = ["derive"] }
 serde_json = "1.0.96"
 tokio = { version = "1.31.0", features = [

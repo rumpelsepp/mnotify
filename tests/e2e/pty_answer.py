@@ -4,12 +4,14 @@
 
 The output goes to LOG. Once the command asks to confirm the emojis, ANSWER
 ("y" or "n") and Enter are typed, or nothing if it is empty, and the terminal
-answers the prompt's cursor position query. Exits with the command's exit code.
+answers the prompt's cursor position query. Exits with the command's exit code, or 99 if the
+command left the terminal in another state (raw mode) than it found it.
 """
 
 import os
 import pty
 import sys
+import termios
 
 PROMPT = b"Confirm that the emojis match"
 # The prompt asks the terminal where the cursor is before it reads keys.
@@ -21,6 +23,7 @@ def main() -> int:
     pid, fd = pty.fork()
     if pid == 0:
         os.execvp(command[0], command)
+    before = termios.tcgetattr(fd)
 
     seen = b""
     answered = False
@@ -40,6 +43,9 @@ def main() -> int:
                 os.write(fd, answer.encode() + b"\r")
                 answered = True
     _, status = os.waitpid(pid, 0)
+    if termios.tcgetattr(fd) != before:
+        print("the terminal was not restored", file=sys.stderr)
+        return 99
     return os.waitstatus_to_exitcode(status)
 
 

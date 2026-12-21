@@ -61,7 +61,7 @@ emojis_of() {
     wait_until 20 grep -qs "Waiting for a verification request" "$BATS_TEST_TMPDIR/a1.out"
 
     run verify_on a2 n --device "$a1_device"
-    assert_failure
+    assert_failure 1
     run grep -q "verification cancelled" "$BATS_TEST_TMPDIR/a2.out"
     assert_success
     run wait_until 10 grep -q "verification cancelled" "$BATS_TEST_TMPDIR/a1.out"

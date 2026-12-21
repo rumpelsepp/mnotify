@@ -1,10 +1,13 @@
+use std::fs::File;
 use std::io::{self, IsTerminal, Read};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::os::fd::{AsFd, OwnedFd};
+use std::sync::{Mutex, PoisonError};
 
-use anyhow::anyhow;
+use anyhow::{Context, anyhow};
 use cli_prompts::{
     DisplayPrompt, prompts::AbortReason, prompts::Confirmation, style::ConfirmationStyle,
 };
+use rustix::termios::{OptionalActions, Termios, tcgetattr, tcsetattr};
 
 pub(crate) fn read_password() -> io::Result<String> {
     if io::stdin().is_terminal() {
@@ -58,17 +61,39 @@ pub(crate) fn read_message() -> io::Result<String> {
     Ok(buf)
 }
 
-/// Whether `confirm` is waiting for an answer.
-static PROMPT_OPEN: AtomicBool = AtomicBool::new(false);
+/// While `confirm` waits for an answer: the terminal and its state before the
+/// prompt switched it to raw mode.
+static OPEN_PROMPT: Mutex<Option<(OwnedFd, Termios)>> = Mutex::new(None);
+
+fn set_open_prompt(prompt: Option<(OwnedFd, Termios)>) -> Option<(OwnedFd, Termios)> {
+    let mut open = OPEN_PROMPT.lock().unwrap_or_else(PoisonError::into_inner);
+    std::mem::replace(&mut *open, prompt)
+}
+
+/// The terminal a prompt reads from, and its state.
+fn terminal_state() -> io::Result<(OwnedFd, Termios)> {
+    let stdin = io::stdin();
+    let terminal = if stdin.is_terminal() {
+        stdin.as_fd().try_clone_to_owned()?
+    } else {
+        File::open("/dev/tty")?.into()
+    };
+    let state = tcgetattr(&terminal)?;
+    Ok((terminal, state))
+}
 
 /// Blocks on terminal input; call it from `spawn_blocking` in async code.
+/// Asks one question at a time: two would compete for the input, and the
+/// second would take the first one's raw mode for the terminal's own state.
 pub(crate) fn confirm(question: &str) -> anyhow::Result<bool> {
-    PROMPT_OPEN.store(true, Ordering::SeqCst);
+    static ASKING: Mutex<()> = Mutex::new(());
+    let _asking = ASKING.lock().unwrap_or_else(PoisonError::into_inner);
+    set_open_prompt(Some(terminal_state().context("no terminal to ask on")?));
     let answer = Confirmation::new(question)
         .default_positive(false)
         .style(ConfirmationStyle::default())
         .display();
-    PROMPT_OPEN.store(false, Ordering::SeqCst);
+    set_open_prompt(None);
     answer.map_err(|e| match e {
         AbortReason::Interrupt => anyhow!("interrupted by user"),
         AbortReason::Error(e) => anyhow!(e),
@@ -79,10 +104,10 @@ pub(crate) fn confirm(question: &str) -> anyhow::Result<bool> {
 /// terminal back. Its thread cannot be stopped and would keep the runtime
 /// from shutting down, so the caller has to exit the process.
 pub(crate) fn abandon_prompt() -> bool {
-    let open = PROMPT_OPEN.load(Ordering::SeqCst);
-    if open {
-        let _ = crossterm::terminal::disable_raw_mode();
-        eprintln!();
-    }
-    open
+    let Some((terminal, state)) = set_open_prompt(None) else {
+        return false;
+    };
+    let _ = tcsetattr(&terminal, OptionalActions::Now, &state);
+    eprintln!();
+    true
 }
