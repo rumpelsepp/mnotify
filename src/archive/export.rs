@@ -1,6 +1,6 @@
 //! `mn export`: the joined rooms of an account into an `Archive`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -121,6 +121,11 @@ pub(crate) struct RoomReport {
     /// history before that upgrade is missing.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     missing_predecessors: Vec<OwnedRoomId>,
+    /// The exported room that has what was exported of the history from
+    /// before the upgrade instead: another one upgraded from the same room,
+    /// or that room itself.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    earlier_history_in: Option<OwnedRoomId>,
     /// What the server failed to deliver; empty if nothing is missing.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     errors: Vec<String>,
@@ -183,6 +188,13 @@ written to {}",
                     room.name, room.room_id
                 ));
             }
+            if let Some(id) = &room.earlier_history_in {
+                out.push_str(&format!(
+                    "\n{} ({}): what was exported of the history from before a room \
+                     upgrade is in {id}",
+                    room.name, room.room_id
+                ));
+            }
             for error in &room.errors {
                 out.push_str(&format!(
                     "\n{} ({}): incomplete: {error}",
@@ -238,14 +250,16 @@ pub(crate) async fn export(client: &Client, opts: &Options) -> anyhow::Result<(A
     };
     // The rooms whose room keys go into the archive.
     let mut key_rooms = BTreeSet::new();
-    // The rooms exported so far, on their own or in a successor, or left out
-    // by --limit.
-    let mut done: BTreeSet<OwnedRoomId> = BTreeSet::new();
+    // The rooms exported so far and in which one their history is: their own
+    // or a successor.
+    let mut history_in: BTreeMap<OwnedRoomId, OwnedRoomId> = BTreeMap::new();
+    // Older rooms not exported on their own, as --limit cut their successor.
+    let mut left_out: BTreeSet<OwnedRoomId> = BTreeSet::new();
     let total = rooms.len();
     progress(format_args!("Exporting {total} rooms"));
     for (i, room) in rooms.iter().enumerate() {
         let name = room.display_name().await?.to_string();
-        if done.contains(room.room_id()) {
+        if history_in.contains_key(room.room_id()) || left_out.contains(room.room_id()) {
             progress(format_args!(
                 "[{}/{total}] {name}: replaced by a newer room, see there",
                 i + 1
@@ -253,7 +267,7 @@ pub(crate) async fn export(client: &Client, opts: &Options) -> anyhow::Result<(A
             continue;
         }
         progress(format_args!("[{}/{total}] {name}", i + 1));
-        done.insert(room.room_id().to_owned());
+        history_in.insert(room.room_id().to_owned(), room.room_id().to_owned());
         let mut errors = Vec::new();
         let encrypted = match room.latest_encryption_state().await {
             Ok(state) => state.is_encrypted(),
@@ -279,16 +293,22 @@ pub(crate) async fn export(client: &Client, opts: &Options) -> anyhow::Result<(A
         // account can read them; their history comes before this one's.
         let mut predecessors: Vec<Room> = Vec::new();
         let mut missing_predecessors = Vec::new();
+        let mut earlier_history_in = None;
         let mut current = room.clone();
         while let Some(predecessor) = current.predecessor_room() {
             let id = predecessor.room_id;
-            if done.contains(&id) {
+            if let Some(holder) = history_in.get(&id) {
+                // Else a loop: this room has it all.
+                if holder != room.room_id() {
+                    complete = false;
+                    earlier_history_in = Some(holder.clone());
+                }
                 break;
             }
             if opts.limit.is_some_and(|l| events.len() >= l) {
                 // Cut by --limit: the older rooms stay out on purpose.
                 complete = false;
-                done.extend(older_rooms(client, &current));
+                left_out.extend(older_rooms(client, &current));
                 break;
             }
             let Some(old) = client.get_room(&id) else {
@@ -334,7 +354,7 @@ pub(crate) async fn export(client: &Client, opts: &Options) -> anyhow::Result<(A
             errors.extend(keys_error);
             errors.extend(older_error.map(|e| format!("{e:#}")));
             key_rooms.insert(id.clone());
-            done.insert(id);
+            history_in.insert(id, room.room_id().to_owned());
             predecessors.push(old.clone());
             current = old;
         }
@@ -363,6 +383,7 @@ pub(crate) async fn export(client: &Client, opts: &Options) -> anyhow::Result<(A
                 .map(|p| p.room_id().to_owned())
                 .collect(),
             missing_predecessors,
+            earlier_history_in,
             errors,
         };
         if opts.media {

@@ -282,7 +282,8 @@ same goes for a room's keys and its member list. Finally it names the
 incomplete rooms and exits non-zero; export those again later with `--room`
 (and import them with `--restart` if you imported the incomplete ones). A
 replaced room the account cannot read is named, too, but is no failure:
-exporting again would not help.
+exporting again would not help. If several rooms replaced the same one, only
+one of them takes its history along; the report names it for the others.
 
 `mn import` creates a room per archived room (same name, topic and
 encryption, and the avatar of a group room), with only you in it; invite

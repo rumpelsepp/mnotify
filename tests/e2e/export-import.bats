@@ -227,6 +227,23 @@ new_messages() {
     assert_equal "$(jq -r '.rooms[0].missing_predecessors[0]' <<<"$output")" "$old"
 }
 
+@test "rooms that replaced the same room tell where its history is" {
+    token=$(token_of a1)
+    for name in left right; do
+        client_api "$token" /createRoom --request POST --data "$(jq -nc --arg r "$room" --arg n "$name" \
+            '{name: $n, creation_content: {predecessor: {room_id: $r, event_id: "$x"}}}')" >/dev/null
+    done
+
+    run --separate-stderr export_archive --no-media --no-keys
+    assert_success
+    # Only one room has the old history, whichever comes first.
+    others=$(jq -c '[.rooms[] | select(.earlier_history_in)]' <<<"$output")
+    refute [ "$(jq length <<<"$others")" = 0 ]
+    assert_equal "$(jq -r 'map(.complete) | any' <<<"$others")" false
+    holder=$(jq -r '.[0].earlier_history_in' <<<"$others")
+    assert_equal "$(jq --arg r "$holder" '[.rooms[] | select(.room_id == $r and .complete)] | length' <<<"$output")" 1
+}
+
 @test "an encrypted room is not imported into an unencrypted one" {
     export_archive >/dev/null
     plain=$(mn_on n1 room create --unencrypted)
