@@ -8,14 +8,14 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{self, BufReader, Read};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use age::secrecy::SecretString;
 use anyhow::{Context, bail};
 use matrix_sdk::ruma::events::room::MediaSource;
-use matrix_sdk::ruma::{MxcUri, OwnedRoomId, OwnedUserId, RoomId, UserId};
+use matrix_sdk::ruma::{OwnedRoomId, OwnedUserId, RoomId, UserId};
 use matrix_sdk_crypto::olm::ExportedRoomKey;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -24,16 +24,16 @@ use crate::client::Client;
 
 pub(crate) mod export;
 pub(crate) mod import;
+pub(crate) mod partial;
 mod update;
 
 const FORMAT: &str = "mnotify-archive";
 const VERSION: u32 = 1;
 
-/// The content of an archive file: a tar with `archive.json` (this struct
-/// without the skipped fields, plus an index of the rooms, see `Header`)
+/// The content of an archive file: a tar with `archive.json` (`Header`)
 /// first, then `rooms/<room id>.json`, `room_keys.json` and
 /// `media/<server>/<media id>`.
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 pub(crate) struct Archive {
     /// Always `mnotify-archive`.
     format: String,
@@ -56,6 +56,14 @@ pub(crate) struct Archive {
 /// `mn-export-<localpart>_<server>-<YYYYmmdd-HHMMSS>.tar.zst.age`, with
 /// anything but ASCII letters, digits, `.` and `-` in the user ID as `_`.
 pub(crate) fn file_name(user_id: &UserId, time: &jiff::ZonedDateTime) -> String {
+    format!(
+        "{}{}{EXTENSION}",
+        file_name_prefix(user_id),
+        time.strftime("%Y%m%d-%H%M%S")
+    )
+}
+
+fn file_name_prefix(user_id: &UserId) -> String {
     let user: String = format!("{}_{}", user_id.localpart(), user_id.server_name())
         .chars()
         .map(|c| match c {
@@ -63,12 +71,10 @@ pub(crate) fn file_name(user_id: &UserId, time: &jiff::ZonedDateTime) -> String 
             _ => '_',
         })
         .collect();
-    format!(
-        "mn-export-{user}-{}.tar.zst.age",
-        time.strftime("%Y%m%d-%H%M%S")
-    )
+    format!("mn-export-{user}-")
 }
 
+const EXTENSION: &str = ".tar.zst.age";
 const HEADER_FILE: &str = "archive.json";
 const ROOM_KEYS_FILE: &str = "room_keys.json";
 const ROOMS_DIR: &str = "rooms/";
@@ -104,187 +110,174 @@ pub(crate) struct ArchivedRoom {
 }
 
 impl Archive {
-    pub(crate) fn new(user_id: OwnedUserId) -> Self {
-        Self {
-            format: FORMAT.to_owned(),
-            version: VERSION,
-            user_id,
-            exported_at: jiff::Timestamp::now().to_string(),
-            rooms: Vec::new(),
-            media: BTreeMap::new(),
-            room_keys: Vec::new(),
-        }
-    }
-
-    /// Pack, compress and encrypt the archive with `passphrase` into `path`
-    /// (mode 0600). An existing file is only replaced with `force`, and only
-    /// once the new one is complete.
-    pub(crate) fn write(&self, path: &Path, passphrase: &str, force: bool) -> anyhow::Result<()> {
-        if !force && path.exists() {
-            bail!("{} exists; pass --force to replace it", path.display());
-        }
-        // Not named after the PID: that may be the same in the next run, e.g. in
-        // a container, and the file of a killed run would be in the way.
-        let suffix = &random_passphrase()[..8];
-        let tmp = path.with_extension(format!("tmp.{suffix}"));
-        let result = (|| -> anyhow::Result<()> {
-            let file = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&tmp)?;
-            let encryptor =
-                age::Encryptor::with_user_passphrase(SecretString::from(passphrase.to_owned()));
-            let mut writer = encryptor.wrap_output(BufWriter::new(file))?;
-            let mut encoder = zstd::Encoder::new(&mut writer, 0)?;
-            self.pack(&mut encoder)?;
-            encoder.finish()?;
-            let mut file = writer.finish()?;
-            file.flush()?;
-            file.into_inner().map_err(|e| e.into_error())?.sync_all()?;
-            fs::rename(&tmp, path)?;
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(&tmp);
-        }
-        result.with_context(|| format!("cannot write {}", path.display()))
-    }
-
-    fn pack(&self, writer: impl Write) -> anyhow::Result<()> {
-        let mtime = u64::try_from(jiff::Timestamp::now().as_second()).unwrap_or_default();
-        let mut tar = tar::Builder::new(writer);
-        let mut append = |path: &str, data: &[u8]| {
-            let mut header = tar::Header::new_gnu();
-            header.set_size(data.len() as u64);
-            header.set_mode(0o600);
-            header.set_mtime(mtime);
-            tar.append_data(&mut header, path, data)
-        };
-        append(HEADER_FILE, &serde_json::to_vec_pretty(&Header::new(self))?)?;
-        for room in &self.rooms {
-            append(&room_file(&room.room_id), &serde_json::to_vec(room)?)?;
-        }
-        append(ROOM_KEYS_FILE, &serde_json::to_vec(&self.room_keys)?)?;
-        for (uri, data) in &self.media {
-            let (server, id) = <&MxcUri>::from(uri.as_str())
-                .parts()
-                .with_context(|| format!("invalid media URI {uri}"))?;
-            append(&format!("{MEDIA_DIR}{server}/{id}"), data)?;
-        }
-        tar.into_inner()?;
-        Ok(())
-    }
-
     pub(crate) fn read(path: &Path, passphrase: &str) -> anyhow::Result<Self> {
-        let file = File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
-        let decryptor = age::Decryptor::new_buffered(BufReader::new(file))
-            .with_context(|| format!("{} is not an age file", path.display()))?;
-        anyhow::ensure!(
-            decryptor.is_scrypt(),
-            "{} is not encrypted with a passphrase",
-            path.display()
-        );
-        let identity = age::scrypt::Identity::new(SecretString::from(passphrase.to_owned()));
-        let reader = decryptor
-            .decrypt(std::iter::once(&identity as &dyn age::Identity))
-            .context("cannot decrypt the archive (wrong passphrase, or a damaged file?)")?;
-        let decoder = zstd::Decoder::new(reader)?;
-        Self::unpack(decoder).with_context(|| format!("{} is no readable archive", path.display()))
+        Self::unpack(open_archive(path, passphrase)?, true)
+            .with_context(|| format!("{} is no readable archive", path.display()))
     }
 
-    fn unpack(reader: impl Read) -> anyhow::Result<Self> {
-        let mut tar = tar::Archive::new(reader);
-        let mut entries = tar.entries()?;
-        let mut header = entries.next().context("the archive is empty")??;
-        anyhow::ensure!(
-            &*header.path()? == Path::new(HEADER_FILE),
-            "{HEADER_FILE} does not come first"
-        );
-        let mut archive: Self = serde_json::from_reader(BufReader::new(&mut header))
-            .with_context(|| format!("cannot read {HEADER_FILE}"))?;
-        anyhow::ensure!(
-            archive.format == FORMAT && archive.version == VERSION,
-            "it is a {} version {} file, not a {FORMAT} version {VERSION}",
-            archive.format,
-            archive.version,
-        );
-        for entry in entries {
-            let mut entry = entry?;
-            let kind = entry.header().entry_type();
-            if kind.is_dir() {
-                continue;
+    /// Without the data of the files: `media` only has their URIs.
+    fn read_without_media(path: &Path, passphrase: &str) -> anyhow::Result<Self> {
+        Self::unpack(open_archive(path, passphrase)?, false)
+            .with_context(|| format!("{} is no readable archive", path.display()))
+    }
+
+    fn unpack(reader: impl Read, media_data: bool) -> anyhow::Result<Self> {
+        let mut rooms = Vec::new();
+        let mut room_keys = Vec::new();
+        let mut media = BTreeMap::new();
+        let header = walk(reader, |file, reader| {
+            match file {
+                ArchiveFile::Room => rooms.push(serde_json::from_reader(BufReader::new(reader))?),
+                ArchiveFile::RoomKeys => {
+                    room_keys = serde_json::from_reader(BufReader::new(reader))?;
+                }
+                ArchiveFile::Media(uri) => {
+                    let mut data = Vec::new();
+                    if media_data {
+                        reader.read_to_end(&mut data)?;
+                    }
+                    media.insert(uri, data);
+                }
             }
-            let path = entry.path()?;
-            let path = path
-                .to_str()
-                .context("a file name is not UTF-8")?
-                .to_owned();
-            anyhow::ensure!(kind.is_file(), "{path} is not a regular file");
-            if path.starts_with(ROOMS_DIR) {
-                let room = serde_json::from_reader(BufReader::new(&mut entry))
-                    .with_context(|| format!("cannot read {path}"))?;
-                archive.rooms.push(room);
+            Ok(())
+        })?;
+        Ok(Self {
+            rooms,
+            media,
+            room_keys,
+            ..header
+        })
+    }
+}
+
+/// Decrypt and decompress the file `path`, encrypted with a passphrase.
+fn open_archive(path: &Path, passphrase: &str) -> anyhow::Result<impl Read + use<>> {
+    let file = File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
+    let decryptor = age::Decryptor::new_buffered(BufReader::new(file))
+        .with_context(|| format!("{} is not an age file", path.display()))?;
+    anyhow::ensure!(
+        decryptor.is_scrypt(),
+        "{} is not encrypted with a passphrase",
+        path.display()
+    );
+    let identity = age::scrypt::Identity::new(SecretString::from(passphrase.to_owned()));
+    let reader = decryptor
+        .decrypt(std::iter::once(&identity as &dyn age::Identity))
+        .context("cannot decrypt the archive (wrong passphrase, or a damaged file?)")?;
+    Ok(zstd::Decoder::new(reader)?)
+}
+
+/// A file in the tar, besides `archive.json`.
+enum ArchiveFile {
+    Room,
+    RoomKeys,
+    /// With its `mxc://` URI.
+    Media(String),
+}
+
+/// Go through all files of the unencrypted tar. Returns what `archive.json`
+/// says.
+fn walk(
+    reader: impl Read,
+    mut visit: impl FnMut(ArchiveFile, &mut dyn Read) -> anyhow::Result<()>,
+) -> anyhow::Result<Archive> {
+    let mut tar = tar::Archive::new(reader);
+    let mut archive: Option<Archive> = None;
+    for entry in tar.entries()? {
+        let mut entry = entry?;
+        let kind = entry.header().entry_type();
+        if kind.is_dir() {
+            continue;
+        }
+        let path = entry.path()?;
+        let path = path
+            .to_str()
+            .context("a file name is not UTF-8")?
+            .to_owned();
+        anyhow::ensure!(kind.is_file(), "{path} is not a regular file");
+        if archive.is_none() {
+            anyhow::ensure!(path == HEADER_FILE, "{HEADER_FILE} does not come first");
+            let header: Archive = serde_json::from_reader(BufReader::new(&mut entry))
+                .with_context(|| format!("cannot read {HEADER_FILE}"))?;
+            anyhow::ensure!(
+                header.format == FORMAT && (1..=VERSION).contains(&header.version),
+                "it is a {} version {} file, not a {FORMAT} up to version {VERSION}",
+                header.format,
+                header.version,
+            );
+            archive = Some(header);
+        } else {
+            let file = if path.starts_with(ROOMS_DIR) {
+                ArchiveFile::Room
             } else if path == ROOM_KEYS_FILE {
-                archive.room_keys = serde_json::from_reader(BufReader::new(&mut entry))
-                    .with_context(|| format!("cannot read {path}"))?;
+                ArchiveFile::RoomKeys
             } else if let Some(media) = path.strip_prefix(MEDIA_DIR) {
-                let mut data = Vec::new();
-                entry.read_to_end(&mut data)?;
-                archive.media.insert(format!("mxc://{media}"), data);
+                ArchiveFile::Media(format!("mxc://{media}"))
             } else {
                 bail!("unexpected file {path}");
-            }
+            };
+            visit(file, &mut entry).with_context(|| format!("cannot read {path}"))?;
         }
-        Ok(archive)
+    }
+    // To the very end: age only notices there that a file was cut short.
+    io::copy(&mut tar.into_inner(), &mut io::sink())?;
+    archive.context("the archive is empty")
+}
+
+/// `archive.json`: what the archive is and an index of its rooms with their
+/// names, for looking into an archive without reading every room. `mn import`
+/// reads the rooms themselves, so older archives without the index work as
+/// well.
+#[derive(Serialize)]
+struct Header {
+    format: &'static str,
+    version: u32,
+    user_id: OwnedUserId,
+    exported_at: String,
+    rooms: Vec<IndexEntry>,
+}
+
+impl Header {
+    fn new(user_id: OwnedUserId, exported_at: String, rooms: Vec<IndexEntry>) -> Self {
+        Self {
+            format: FORMAT,
+            version: VERSION,
+            user_id,
+            exported_at,
+            rooms,
+        }
     }
 }
 
-/// `archive.json`: the archive's own fields and an index of its rooms with
-/// their names, for looking into an archive without reading every room. Only
-/// written; `mn import` reads the rooms themselves, so older archives
-/// without the index work as well.
-#[derive(Serialize)]
-struct Header<'a> {
-    #[serde(flatten)]
-    archive: &'a Archive,
-    rooms: Vec<IndexEntry<'a>>,
-}
-
-#[derive(Serialize)]
-struct IndexEntry<'a> {
-    room_id: &'a OwnedRoomId,
+#[derive(Serialize, Deserialize)]
+struct IndexEntry {
+    room_id: OwnedRoomId,
     /// The name as the exporting account saw it (for a direct chat, the
     /// other person).
-    display_name: &'a str,
-    name: Option<&'a str>,
+    display_name: String,
+    name: Option<String>,
     is_direct: bool,
     is_encrypted: bool,
     events: usize,
     /// The rooms it was upgraded from, newest first; their history is in it.
-    #[serde(skip_serializing_if = "<[_]>::is_empty")]
-    predecessors: &'a [OwnedRoomId],
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    predecessors: Vec<OwnedRoomId>,
     /// The room in the tar.
     file: String,
 }
 
-impl<'a> Header<'a> {
-    fn new(archive: &'a Archive) -> Self {
-        let rooms = archive
-            .rooms
-            .iter()
-            .map(|room| IndexEntry {
-                room_id: &room.room_id,
-                display_name: &room.display_name,
-                name: room.name.as_deref(),
-                is_direct: room.is_direct,
-                is_encrypted: room.is_encrypted,
-                events: room.events.len(),
-                predecessors: &room.predecessors,
-                file: room_file(&room.room_id),
-            })
-            .collect();
-        Self { archive, rooms }
+impl IndexEntry {
+    fn new(room: &ArchivedRoom) -> Self {
+        Self {
+            room_id: room.room_id.clone(),
+            display_name: room.display_name.clone(),
+            name: room.name.clone(),
+            is_direct: room.is_direct,
+            is_encrypted: room.is_encrypted,
+            events: room.events.len(),
+            predecessors: room.predecessors.clone(),
+            file: room_file(&room.room_id),
+        }
     }
 }
 
@@ -365,6 +358,10 @@ fn content_media(content: &Value) -> Option<(String, MediaSource)> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
+    use super::export::RoomReport;
+    use super::partial::{Content, Job, Partial, RoomPart};
     use super::*;
 
     #[test]
@@ -377,67 +374,225 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_failed_write_leaves_the_old_archive_alone() {
-        let dir = std::env::temp_dir().join(format!("mn-archive-{}", random_passphrase()));
-        fs::create_dir(&dir).unwrap();
-        let path = dir.join("a.tar.zst.age");
-        let mut archive = Archive::new("@alice:example.org".try_into().unwrap());
-        archive.write(&path, "secret", false).unwrap();
-        let before = fs::read(&path).unwrap();
+    /// A directory with an export of `!a:example.org` and `!b/c`, the first
+    /// with a file, before it is put together.
+    fn exported() -> (tempfile::TempDir, PathBuf, Partial, Vec<RoomPart>) {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.tar.zst.age");
+        let (mut partial, states) = Partial::open(&file, job(), "secret").unwrap();
+        assert!(states.is_empty());
+        for id in ["!a:example.org", "!b/c"] {
+            let mut files = partial.files();
+            if id == "!a:example.org" {
+                files.add(URI.to_owned(), b"plain file").unwrap();
+            }
+            let downloaded = files.finish().unwrap();
+            let room = room(id);
+            let state = RoomPart {
+                report: RoomReport::for_test(&room),
+                index: IndexEntry::new(&room),
+                media: update::media_uris(std::slice::from_ref(&room)),
+                downloaded,
+                left_out: Vec::new(),
+            };
+            partial.add_room(&room, &state).unwrap();
+        }
+        let (partial, states) = Partial::open(&file, job(), "secret").unwrap();
+        (dir, file, partial, states)
+    }
 
-        // Fails after a part of the new archive has been written.
-        archive.media.insert("not a URI".to_owned(), vec![0]);
-        assert!(archive.write(&path, "secret", true).is_err());
-        assert_eq!(fs::read(&path).unwrap(), before);
-        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+    const URI: &str = "mxc://example.org/abc_DEF-1";
 
-        archive.media.clear();
-        archive.write(&path, "secret", true).unwrap();
-        assert!(Archive::read(&path, "secret").is_ok());
-        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
-        fs::remove_dir_all(&dir).unwrap();
+    fn job() -> Job {
+        Job {
+            user_id: "@alice:example.org".try_into().unwrap(),
+            rooms: Vec::new(),
+            limit: None,
+            keys: true,
+            media: true,
+            updates: None,
+        }
+    }
+
+    fn room(id: &str) -> ArchivedRoom {
+        ArchivedRoom {
+            room_id: id.try_into().unwrap(),
+            name: None,
+            display_name: id.to_owned(),
+            topic: None,
+            is_direct: false,
+            is_encrypted: true,
+            members: BTreeMap::new(),
+            avatar: None,
+            predecessors: Vec::new(),
+            complete: true,
+            errors: Vec::new(),
+            events: vec![
+                serde_json::json!({"type": "m.room.message", "content": {"body": "plain text"}}),
+            ],
+        }
+    }
+
+    fn content(states: Vec<RoomPart>, replace: bool) -> Content<'static> {
+        Content {
+            header: Header::new(
+                "@alice:example.org".try_into().unwrap(),
+                "2026-12-21T12:00:00Z".to_owned(),
+                states.into_iter().map(|s| s.index).collect(),
+            ),
+            kept: Vec::new(),
+            room_keys: &[],
+            media: HashSet::from([URI.to_owned()]),
+            downloaded: HashSet::from([URI.to_owned()]),
+            update: false,
+            replace,
+        }
+    }
+
+    fn files_in(dir: &Path) -> Vec<PathBuf> {
+        fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect()
     }
 
     #[test]
-    fn pack_and_unpack_round_trip() {
-        let mut archive = Archive::new("@alice:example.org".try_into().unwrap());
-        for id in ["!a:example.org", "!b/c"] {
-            archive.rooms.push(ArchivedRoom {
-                room_id: id.try_into().unwrap(),
-                name: None,
-                display_name: id.to_owned(),
-                topic: None,
-                is_direct: false,
-                is_encrypted: true,
-                members: BTreeMap::new(),
-                avatar: None,
-                predecessors: Vec::new(),
-                complete: true,
-                errors: Vec::new(),
-                events: vec![serde_json::json!({"type": "m.room.message"})],
-            });
-        }
-        archive
-            .media
-            .insert("mxc://example.org/abc_DEF-1".to_owned(), vec![0, 1, 2]);
+    fn an_export_is_put_together_from_its_parts() {
+        let (dir, file, partial, states) = exported();
+        assert_eq!(states.len(), 2);
+        assert_eq!(states[0].downloaded, [URI]);
+        partial
+            .assemble(&file, "secret", content(states, false))
+            .unwrap();
+        // The parts are gone.
+        assert_eq!(files_in(dir.path()), std::slice::from_ref(&file));
 
-        let mut packed = Vec::new();
-        archive.pack(&mut packed).unwrap();
-
-        let mut tar = tar::Archive::new(packed.as_slice());
+        let mut tar = tar::Archive::new(open_archive(&file, "secret").unwrap());
         let header: Value =
             serde_json::from_reader(tar.entries().unwrap().next().unwrap().unwrap()).unwrap();
         assert_eq!(header["rooms"][1]["display_name"], "!b/c");
         assert_eq!(header["rooms"][1]["file"], "rooms/!b_c.json");
         assert_eq!(header["rooms"][1]["events"], 1);
-        let unpacked = Archive::unpack(packed.as_slice()).unwrap();
 
-        assert_eq!(unpacked.user_id, archive.user_id);
-        let ids: Vec<_> = unpacked.rooms.iter().map(|r| r.room_id.as_str()).collect();
+        let archive = Archive::read(&file, "secret").unwrap();
+        assert_eq!(archive.user_id, "@alice:example.org");
+        let ids: Vec<_> = archive.rooms.iter().map(|r| r.room_id.as_str()).collect();
         assert_eq!(ids, ["!a:example.org", "!b/c"]);
-        assert_eq!(unpacked.rooms[0].events, archive.rooms[0].events);
-        assert_eq!(unpacked.media, archive.media);
-        assert!(unpacked.room_keys.is_empty());
+        assert_eq!(archive.rooms[0].events, room("!a:example.org").events);
+        assert_eq!(archive.media[URI], b"plain file");
+        assert!(archive.room_keys.is_empty());
+    }
+
+    #[test]
+    fn the_parts_are_encrypted_and_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (_dir, file, mut partial, _) = exported();
+        // Also those still being written.
+        let mut files = partial.files();
+        files.add(URI.to_owned(), b"plain file").unwrap();
+        let parts = files_in(&partial::dir_of(&file));
+        // The job, two rooms, and the files of the first and of the next one.
+        assert_eq!(parts.len(), 5);
+        for part in parts {
+            assert_eq!(
+                fs::metadata(&part).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert!(!part.to_str().unwrap().contains("example.org"));
+            // The header may still be in the buffer of an unfinished one.
+            let data = fs::read(&part).unwrap();
+            assert!(data.is_empty() || data.starts_with(b"age-encryption.org/v1\n"));
+        }
+        let dir = fs::metadata(partial::dir_of(&file)).unwrap();
+        assert_eq!(dir.permissions().mode() & 0o777, 0o700);
+    }
+
+    #[test]
+    fn only_the_same_export_goes_on() {
+        let (_dir, file, _, _) = exported();
+        assert!(Partial::open(&file, job(), "wrong").is_err());
+        let other = Job {
+            limit: Some(1),
+            ..job()
+        };
+        let error = Partial::open(&file, other, "secret").err().unwrap();
+        assert!(format!("{error:#}").contains("other options"));
+    }
+
+    #[test]
+    fn files_of_an_interrupted_room_are_not_downloaded_again() {
+        const OTHER: &str = "mxc://example.org/other";
+        let (_dir, file, mut partial, _) = exported();
+        let mut files = partial.files();
+        files.add(OTHER.to_owned(), b"x").unwrap();
+        // Complete, but the room is not; and one more that is not.
+        files.finish().unwrap();
+        let tmp = partial::dir_of(&file).join("00003.00002.media.age.tmp");
+        fs::write(&tmp, "x").unwrap();
+
+        let (mut partial, states) = Partial::open(&file, job(), "secret").unwrap();
+        assert_eq!(states.len(), 2);
+        assert!(!tmp.exists());
+        let mut files = partial.files();
+        assert!(files.take_leftover(OTHER));
+        assert!(files.has(OTHER));
+        assert!(!files.take_leftover(OTHER));
+        files.add("mxc://example.org/new".to_owned(), b"y").unwrap();
+        assert_eq!(files.finish().unwrap().len(), 2);
+        assert_eq!(files_in(&partial::dir_of(&file)).len(), 6);
+    }
+
+    #[test]
+    fn an_interrupted_export_is_found_by_its_default_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let alice = <&UserId>::try_from("@alice:example.org").unwrap();
+        assert!(partial::unfinished(dir.path(), alice).is_none());
+        let file = dir.path().join(file_name(
+            alice,
+            &"2026-12-15T16:50:30+01:00[Europe/Berlin]".parse().unwrap(),
+        ));
+        Partial::open(&file, job(), "secret").unwrap();
+        assert_eq!(partial::unfinished(dir.path(), alice).unwrap(), file);
+        let bob = <&UserId>::try_from("@bob:example.org").unwrap();
+        assert!(partial::unfinished(dir.path(), bob).is_none());
+    }
+
+    #[test]
+    fn a_failed_write_leaves_the_old_archive_and_the_parts_alone() {
+        let (dir, file, partial, states) = exported();
+        fs::write(&file, "old").unwrap();
+        assert!(
+            partial
+                .assemble(&file, "secret", content(states, false))
+                .is_err()
+        );
+        assert_eq!(fs::read(&file).unwrap(), b"old");
+        assert_eq!(files_in(dir.path()).len(), 2);
+
+        let (partial, states) = Partial::open(&file, job(), "secret").unwrap();
+        partial
+            .assemble(&file, "secret", content(states, true))
+            .unwrap();
+        assert!(Archive::read(&file, "secret").is_ok());
+        assert_eq!(files_in(dir.path()).len(), 1);
+    }
+
+    #[test]
+    fn a_damaged_archive_is_noticed() {
+        let (_dir, file, partial, states) = exported();
+        partial
+            .assemble(&file, "secret", content(states, false))
+            .unwrap();
+        let good = fs::read(&file).unwrap();
+
+        let mut bad = good.clone();
+        let last = bad.len() - 1;
+        bad[last] ^= 1;
+        fs::write(&file, &bad).unwrap();
+        assert!(Archive::read(&file, "secret").is_err());
+
+        fs::write(&file, &good[..good.len() - 1]).unwrap();
+        assert!(Archive::read(&file, "secret").is_err());
     }
 }

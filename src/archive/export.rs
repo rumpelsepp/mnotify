@@ -1,8 +1,8 @@
-//! `mn export`: the joined rooms of an account into an `Archive`.
+//! `mn export`: the joined rooms of an account into an archive, room by room.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::File;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::Context;
@@ -16,12 +16,16 @@ use matrix_sdk::ruma::events::room::encrypted::OriginalSyncRoomEncryptedEvent;
 use matrix_sdk::ruma::serde::Raw;
 use matrix_sdk::ruma::{OwnedRoomId, RoomId, UInt};
 use matrix_sdk::{Room, RoomMemberships, RoomState};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tracing::{info, warn};
 
+use super::partial::{Content, Job, Partial, RoomFiles, RoomPart};
 use super::update::{self, Known, KnownHistory};
-use super::{Archive, ArchivedRoom, KeyFile, is_undecryptable, media_source, random_passphrase};
+use super::{
+    Archive, ArchivedRoom, Header, IndexEntry, KeyFile, is_undecryptable, media_source,
+    random_passphrase,
+};
 use crate::client::Client;
 use crate::output::{self, Output};
 use crate::terminal::progress;
@@ -106,7 +110,17 @@ pub(crate) struct Options {
     pub(crate) media: bool,
 }
 
-#[derive(Serialize)]
+/// Where the archive goes.
+pub(crate) struct Target<'a> {
+    pub(crate) file: &'a Path,
+    pub(crate) passphrase: &'a str,
+    /// Add to the archive that is there.
+    pub(crate) update: bool,
+    /// Replace a file that is there.
+    pub(crate) force: bool,
+}
+
+#[derive(Serialize, Deserialize)]
 pub(crate) struct RoomReport {
     room_id: OwnedRoomId,
     name: String,
@@ -122,11 +136,11 @@ pub(crate) struct RoomReport {
     media_failed: usize,
     complete: bool,
     /// The rooms it was upgraded from, newest first; their history is in it.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     predecessors: Vec<OwnedRoomId>,
     /// The room it was upgraded from that the account cannot read; the
     /// history before that upgrade is missing.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     missing_predecessors: Vec<OwnedRoomId>,
     /// The exported room that has what was exported of the history from
     /// before the upgrade instead: another one upgraded from the same room,
@@ -134,13 +148,13 @@ pub(crate) struct RoomReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     earlier_history_in: Option<OwnedRoomId>,
     /// What the server failed to deliver; empty if nothing is missing.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     errors: Vec<String>,
 }
 
 #[derive(Serialize)]
 pub(crate) struct Report {
-    /// The archive written; set by the caller.
+    /// The archive written.
     pub(crate) file: PathBuf,
     room_keys: usize,
     rooms: Vec<RoomReport>,
@@ -233,6 +247,26 @@ written to {}",
     }
 }
 
+#[cfg(test)]
+impl RoomReport {
+    pub(super) fn for_test(room: &ArchivedRoom) -> Self {
+        Self {
+            room_id: room.room_id.clone(),
+            name: room.display_name.clone(),
+            events: room.events.len(),
+            new_events: None,
+            undecryptable: 0,
+            media: 0,
+            media_failed: 0,
+            complete: room.complete,
+            predecessors: Vec::new(),
+            missing_predecessors: Vec::new(),
+            earlier_history_in: None,
+            errors: Vec::new(),
+        }
+    }
+}
+
 impl Report {
     /// Rooms the server failed to deliver in full.
     pub(crate) fn failed(&self) -> usize {
@@ -240,14 +274,24 @@ impl Report {
     }
 }
 
-/// Export the rooms of `client`, which must be caught up on all rooms. With
-/// an `old` archive of the account, only what is missing there is fetched.
+/// Export the rooms of `client`, which must be caught up on all rooms, or go on
+/// with an interrupted export. To update an archive, only what is missing there
+/// is fetched.
+///
+/// Each room is on the disk (encrypted, see `Partial`) before the next one is
+/// fetched, and each file before the next one.
 pub(crate) async fn export(
     client: &Client,
     opts: &Options,
-    old: Option<Archive>,
-) -> anyhow::Result<(Archive, Report)> {
+    target: &Target<'_>,
+) -> anyhow::Result<Report> {
     let user_id = client.user_id().context("not logged in")?.to_owned();
+    let old = if target.update {
+        progress(format_args!("Reading {}", target.file.display()));
+        Some(Archive::read_without_media(target.file, target.passphrase)?)
+    } else {
+        None
+    };
     if let Some(old) = &old {
         anyhow::ensure!(
             old.user_id == user_id,
@@ -281,19 +325,45 @@ pub(crate) async fn export(
         );
     }
 
+    let mut job = Job {
+        user_id,
+        rooms: opts.rooms.clone(),
+        limit: opts.limit,
+        keys: opts.keys,
+        media: opts.media,
+        updates: old.as_ref().map(|old| old.exported_at.clone()),
+    };
+    job.rooms.sort();
+    let (partial, states) = Partial::open(target.file, job, target.passphrase)?;
+    export_into(partial, states, client, opts, target, rooms, backup, old)
+        .await
+        .context("the export is not finished; repeat the command to go on where it stopped")
+}
+
+/// Export what is missing in `partial`, which has the rooms in `states`, and
+/// make the archive of it.
+#[expect(clippy::too_many_arguments, reason = "the second half of `export`")]
+async fn export_into(
+    mut partial: Partial,
+    mut states: Vec<RoomPart>,
+    client: &Client,
+    opts: &Options,
+    target: &Target<'_>,
+    rooms: Vec<Room>,
+    backup: bool,
+    old: Option<Archive>,
+) -> anyhow::Result<Report> {
+    let user_id = client.user_id().context("not logged in")?.to_owned();
+    let ids: BTreeSet<OwnedRoomId> = rooms.iter().map(|r| r.room_id().to_owned()).collect();
     let updating = old.is_some();
-    let mut archive = Archive::new(user_id);
-    let mut known = Known::default();
-    if let Some(old) = old {
-        known = Known::new(old.rooms);
-        archive.media = old.media;
-        archive.room_keys = old.room_keys;
-    }
-    let mut report = Report {
-        file: PathBuf::new(),
-        room_keys: 0,
-        rooms: Vec::new(),
-        kept_rooms: None,
+    // `have`: the files the new archive will have so far.
+    let (mut known, mut have, mut room_keys) = match old {
+        Some(old) => (
+            Known::new(old.rooms),
+            old.media.into_keys().collect::<HashSet<String>>(),
+            old.room_keys,
+        ),
+        None => (Known::default(), HashSet::new(), Vec::new()),
     };
     // The rooms whose room keys go into the archive.
     let mut key_rooms = BTreeSet::new();
@@ -308,9 +378,30 @@ pub(crate) async fn export(
     }
     // Older rooms not exported on their own, as --limit cut their successor.
     let mut left_out: BTreeSet<OwnedRoomId> = BTreeSet::new();
+    // What an interrupted run got done.
+    for state in &states {
+        let room_id = &state.index.room_id;
+        for id in std::iter::once(room_id).chain(&state.index.predecessors) {
+            history_in.insert(id.clone(), room_id.clone());
+            key_rooms.insert(id.clone());
+            known.take(id);
+        }
+        left_out.extend(state.left_out.iter().cloned());
+        have.extend(state.downloaded.iter().cloned());
+    }
+    let finished: BTreeSet<OwnedRoomId> = states.iter().map(|s| s.index.room_id.clone()).collect();
     let total = rooms.len();
     progress(format_args!("Exporting {total} rooms"));
+    if !finished.is_empty() {
+        progress(format_args!(
+            "Going on with an interrupted export that has {} of them",
+            finished.len()
+        ));
+    }
     for (i, room) in rooms.iter().enumerate() {
+        if finished.contains(room.room_id()) {
+            continue;
+        }
         let name = room.display_name().await?.to_string();
         if history_in.contains_key(room.room_id()) || left_out.contains(room.room_id()) {
             progress(format_args!(
@@ -321,6 +412,7 @@ pub(crate) async fn export(
         }
         progress(format_args!("[{}/{total}] {name}", i + 1));
         history_in.insert(room.room_id().to_owned(), room.room_id().to_owned());
+        let mut newly_left_out = Vec::new();
         let mut errors = Vec::new();
         let encrypted = match room.latest_encryption_state().await {
             Ok(state) => state.is_encrypted(),
@@ -375,7 +467,7 @@ pub(crate) async fn export(
             if opts.limit.is_some_and(|l| events.len() >= l) {
                 // Cut by --limit: the older rooms stay out on purpose.
                 complete = false;
-                left_out.extend(current.iter().flat_map(|r| older_rooms(client, r)));
+                newly_left_out.extend(current.iter().flat_map(|r| older_rooms(client, r)));
                 break;
             }
             let mut archived = known.take(&id).unwrap_or_default();
@@ -459,9 +551,14 @@ pub(crate) async fn export(
             earlier_history_in,
             errors,
         };
+        let mut files = partial.files();
         if opts.media {
             for (uri, source) in events.iter().filter_map(media_source) {
-                if archive.media.contains_key(&uri) {
+                if have.contains(&uri) || files.has(&uri) {
+                    continue;
+                }
+                if files.take_leftover(&uri) {
+                    room_report.media += 1;
                     continue;
                 }
                 let request = MediaRequestParameters {
@@ -470,7 +567,7 @@ pub(crate) async fn export(
                 };
                 match client.media().get_media_content(&request, false).await {
                     Ok(data) => {
-                        archive.media.insert(uri, data);
+                        files.add(uri, &data)?;
                         room_report.media += 1;
                     }
                     Err(e) => {
@@ -488,14 +585,14 @@ pub(crate) async fn export(
             let old = known.room(room.room_id()).and_then(|r| r.avatar.clone());
             avatar(
                 client,
-                &mut archive,
+                opts.media.then_some((&mut files, &have)),
                 room,
-                opts.media,
                 old,
                 &mut room_report,
             )
-            .await
+            .await?
         };
+        let downloaded = files.finish()?;
 
         // Newest first, so a current display name wins over an older one.
         let mut members = std::collections::BTreeMap::new();
@@ -522,7 +619,7 @@ pub(crate) async fn export(
                     .or_insert_with(|| name.clone());
             }
         }
-        archive.rooms.push(ArchivedRoom {
+        let archived = ArchivedRoom {
             room_id: room.room_id().to_owned(),
             name: room.name(),
             display_name: room_report.name.clone(),
@@ -535,7 +632,7 @@ pub(crate) async fn export(
             errors: room_report.errors.clone(),
             predecessors: room_report.predecessors.clone(),
             events,
-        });
+        };
         let mut summary = format!("{} events", room_report.events);
         if let Some(new) = room_report.new_events {
             summary.push_str(&format!(" ({new} new)"));
@@ -546,64 +643,102 @@ pub(crate) async fn export(
         if !room_report.errors.is_empty() {
             summary.push_str(", incomplete (see the report)");
         }
+        have.extend(downloaded.iter().cloned());
+        left_out.extend(newly_left_out.iter().cloned());
+        let state = RoomPart {
+            report: room_report,
+            index: IndexEntry::new(&archived),
+            media: update::media_uris(std::slice::from_ref(&archived)),
+            downloaded,
+            left_out: newly_left_out,
+        };
+        partial.add_room(&archived, &state)?;
+        states.push(state);
         progress(format_args!("    {summary}"));
-        report.rooms.push(room_report);
     }
 
     if opts.keys {
         progress(format_args!("Exporting the room keys"));
         let keys = export_keys(client, &key_rooms).await?;
-        archive.room_keys = update::merge_keys(archive.room_keys, keys);
+        room_keys = update::merge_keys(room_keys, keys);
     }
-    report.room_keys = archive.room_keys.len();
 
-    if updating {
-        let kept = known.into_rest(|id| history_in.contains_key(id));
-        report.kept_rooms = Some(
+    let kept = known.into_rest(|id| history_in.contains_key(id));
+    let mut report = Report {
+        file: target.file.to_owned(),
+        room_keys: room_keys.len(),
+        rooms: Vec::new(),
+        kept_rooms: updating.then(|| {
             kept.iter()
                 .map(|r| KeptRoom {
                     room_id: r.room_id.clone(),
                     name: r.display_name.clone(),
                 })
-                .collect(),
-        );
-        archive.rooms.extend(kept);
-        // Without the files of deleted messages and former avatars.
-        let uris = update::media_uris(&archive.rooms);
-        archive.media.retain(|uri, _| uris.contains(uri));
+                .collect()
+        }),
+    };
+    let mut media = update::media_uris(&kept);
+    let mut index = Vec::new();
+    let mut downloaded = HashSet::new();
+    for state in states {
+        media.extend(state.media);
+        downloaded.extend(state.downloaded);
+        index.push(state.index);
+        report.rooms.push(state.report);
     }
-    Ok((archive, report))
+    index.extend(kept.iter().map(IndexEntry::new));
+
+    progress(format_args!("Writing {}", target.file.display()));
+    let content = Content {
+        header: Header::new(user_id, partial.started_at.clone(), index),
+        kept,
+        room_keys: &room_keys,
+        media,
+        downloaded,
+        update: target.update,
+        replace: target.force || target.update,
+    };
+    partial.assemble(target.file, target.passphrase, content)?;
+    Ok(report)
 }
 
-/// The `m.room.avatar` content of `room`, if it has an avatar; with `media`,
-/// its file goes into the archive (and counts in `report`). If the server
-/// does not deliver it, it is the `old` one from the archive to update.
+/// The `m.room.avatar` content of `room`, if it has an avatar; its file goes
+/// into `files`, if given, unless the archive has it already (and counts in
+/// `report`). If the server does not deliver it, it is the `old` one from the
+/// archive to update.
 async fn avatar(
     client: &Client,
-    archive: &mut Archive,
+    files: Option<(&mut RoomFiles<'_>, &HashSet<String>)>,
     room: &Room,
-    media: bool,
     old: Option<Value>,
     report: &mut RoomReport,
-) -> Option<Value> {
+) -> anyhow::Result<Option<Value>> {
     let state = match room.get_state_event(StateEventType::RoomAvatar, "").await {
         Ok(Some(RawAnySyncOrStrippedState::Sync(raw))) => raw,
-        Ok(_) => return None,
+        Ok(_) => return Ok(None),
         Err(e) => {
             warn!("cannot read the avatar of {}: {e}", room.room_id());
-            return old;
+            return Ok(old);
         }
     };
-    let content = serde_json::from_str::<Value>(state.json().get()).ok()?["content"].take();
-    let uri = content["url"].as_str()?.to_owned();
-    if media && !archive.media.contains_key(&uri) {
+    let content = serde_json::from_str::<Value>(state.json().get())
+        .map(|mut event| event["content"].take())
+        .unwrap_or_default();
+    let Some(uri) = content["url"].as_str().map(ToOwned::to_owned) else {
+        return Ok(None);
+    };
+    if let Some((files, have)) = files
+        && !have.contains(&uri)
+        && !files.has(&uri)
+        && !files.take_leftover(&uri)
+    {
         let request = MediaRequestParameters {
             source: MediaSource::Plain(uri.as_str().into()),
             format: MediaFormat::File,
         };
         match client.media().get_media_content(&request, false).await {
             Ok(data) => {
-                archive.media.insert(uri.clone(), data);
+                files.add(uri, &data)?;
                 report.media += 1;
             }
             Err(e) => {
@@ -612,7 +747,7 @@ async fn avatar(
             }
         }
     }
-    Some(content)
+    Ok(Some(content))
 }
 
 /// How many successors of `room` (rooms it was upgraded into) are among

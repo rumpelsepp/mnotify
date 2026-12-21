@@ -107,6 +107,47 @@ new_messages() {
     assert_success
 }
 
+@test "an interrupted export goes on, and leaves nothing readable on the disk" {
+    for name in first second; do
+        other=$(mn_on a1 room create --name "$name")
+        mn_on a1 send --room "$other" "plain text" >/dev/null
+        mn_on a1 send --room "$other" --attachment "$BATS_TEST_TMPDIR/backup.log" >/dev/null
+    done
+
+    # Killed as soon as a room is done.
+    export_archive >/dev/null 2>&1 &
+    for _ in $(seq 1200); do
+        [ -e "$archive.partial/00001.room.age" ] && break
+        sleep 0.05
+    done
+    pkill -KILL -f "^$MN --json export $archive"
+    wait $! || true
+    assert [ ! -e "$archive" ]
+    assert [ -e "$archive.partial/00001.room.age" ]
+    run grep -rlE "plain text|log line|$alice" "$archive.partial"
+    assert_failure
+    for part in "$archive.partial"/*.age; do
+        assert_equal "$(head -c 21 "$part")" "age-encryption.org/v1"
+    done
+    done_before=$(stat -c %i "$archive.partial/00001.room.age")
+
+    run export_archive --limit 1
+    assert_failure
+    assert_output --partial "other options"
+    assert_equal "$(stat -c %i "$archive.partial/00001.room.age")" "$done_before"
+
+    run --separate-stderr export_archive
+    assert_success
+    assert_regex "$stderr" "Going on with the interrupted export"
+    assert_equal "$(jq -r '.rooms | length' <<<"$output")" 3
+    assert_equal "$(jq -r '[.rooms[].media] | add' <<<"$output")" 3
+    assert [ ! -e "$archive.partial" ]
+
+    import_archive
+    assert_success
+    assert_equal "$(jq -r '[.rooms[].posted] | add' <<<"$output")" 9
+}
+
 @test "--update adds what is new, and the import goes on from there" {
     run export_archive --update
     assert_failure

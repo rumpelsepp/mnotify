@@ -34,9 +34,38 @@ can be unpacked without `mn`, see [the archive format](archive-format.md).
 | `--force` | Replace an existing file |
 | `--update` | Add what is new to an existing archive, see [below](#updating-an-archive) |
 
-The files are held in memory until the archive is written; with a lot of large
-files, export without them. On a terminal, `mn export` prints its progress to
-stderr.
+On a terminal, `mn export` prints its progress to stderr.
+
+### Interrupted exports
+
+`mn export` works room by room and writes each room to disk before it fetches
+the next one, and each file as soon as it is downloaded. Until the archive is
+complete, all that is in the directory `<archive>.partial` next to it. If the
+export is interrupted (Ctrl-C, a crash, a reboot), **repeat the same
+command**:
+
+- Finished rooms are not fetched again; messages sent to them since then come
+  with the next `--update`.
+- In the room it was at, the history is fetched again, but not the files (except
+  for the last 64 MB or so).
+- Without a file name, `mn export` finds the interrupted export of the account
+  in the directory by itself.
+- What the server did not deliver (see the report) is not tried again; complete
+  it with `--update` afterwards.
+- It needs the same passphrase and the same options. To start over instead,
+  delete the directory.
+
+**Nothing is written to disk unencrypted.** The parts are encrypted with a key made
+for this export, which is stored encrypted with your passphrase. What the
+directory does show is the number of rooms and how large they are.
+
+At the end, the parts are put together as the archive and deleted, so an export
+needs free space for about twice the size of the archive; an update, for the new
+archive and the parts besides the old archive.
+
+The messages of one room at a time are held in memory, and one file. An update
+also holds the messages (not the files) of the archive in memory, and an import
+the whole archive.
 
 ### Upgraded rooms
 
@@ -79,8 +108,8 @@ $ mn export --update mn-export-alice_….tar.zst.age    # asks for its passphras
   a room. To be sure to get older ones, make a new export.
 
 The new archive replaces the old one only once it is written completely. If
-`mn` is interrupted before, the old one stays as it was; a
-`….tmp.<random letters>` file may be left next to it and can be deleted.
+`mn` is interrupted before, the old one stays as it was, and repeating the
+command [goes on](#interrupted-exports).
 `mn import` of the updated archive continues where the last import stopped, see
 [Resuming](#resuming).
 

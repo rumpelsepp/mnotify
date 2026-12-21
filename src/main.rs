@@ -686,9 +686,12 @@ async fn run(
             let user_id = client.user_id().context("not logged in")?;
             let mut file = match file {
                 Some(file) if !file.is_dir() => file,
-                dir => dir
-                    .unwrap_or_default()
-                    .join(archive::file_name(user_id, &jiff::ZonedDateTime::now())),
+                dir => {
+                    let dir = dir.unwrap_or_default();
+                    archive::partial::unfinished(&dir, user_id).unwrap_or_else(|| {
+                        dir.join(archive::file_name(user_id, &jiff::ZonedDateTime::now()))
+                    })
+                }
             };
             // Before the export, which can take long.
             if update {
@@ -705,13 +708,14 @@ async fn run(
                     file.display()
                 );
             }
-            let passphrase = terminal::read_passphrase(!update)?;
-            let old = if update {
-                terminal::progress(format_args!("Reading {}", file.display()));
-                Some(archive::Archive::read(&file, &passphrase)?)
-            } else {
-                None
-            };
+            let goes_on = archive::partial::is_started(&file);
+            if goes_on {
+                eprintln!(
+                    "Going on with the interrupted export in {}",
+                    archive::partial::dir_of(&file).display()
+                );
+            }
+            let passphrase = terminal::read_passphrase(!update && !goes_on)?;
             let mut rooms = Vec::new();
             for r in &room {
                 rooms.push(client.resolve_room_id(r).await?);
@@ -722,17 +726,20 @@ async fn run(
                 keys: !no_keys,
                 media: !no_media,
             };
-            let (archive, mut report) = archive::export::export(client, &opts, old).await?;
-            terminal::progress(format_args!("Writing {}", file.display()));
-            archive.write(&file, &passphrase, force || update)?;
-            report.file = file;
+            let target = archive::export::Target {
+                file: &file,
+                passphrase: &passphrase,
+                update,
+                force,
+            };
+            let report = archive::export::export(client, &opts, &target).await?;
             output::print(json, &report)?;
             let failed = report.failed();
             if failed > 0 {
                 bail!(
                     "{} was written, but {failed} rooms are incomplete; \
                      complete them later with --update",
-                    report.file.display()
+                    file.display()
                 );
             }
         }
