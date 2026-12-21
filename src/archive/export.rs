@@ -9,6 +9,7 @@ use anyhow::Context;
 use matrix_sdk::deserialized_responses::RawAnySyncOrStrippedState;
 use matrix_sdk::media::{MediaFormat, MediaRequestParameters};
 use matrix_sdk::room::{Messages, MessagesOptions};
+use matrix_sdk::ruma::api::error::ErrorKind;
 use matrix_sdk::ruma::events::StateEventType;
 use matrix_sdk::ruma::events::room::MediaSource;
 use matrix_sdk::ruma::{OwnedRoomId, RoomId, UInt};
@@ -29,6 +30,10 @@ const PAGE_SIZE: u32 = 500;
 /// asks for half as many events: a homeserver that has to backfill a
 /// federated room may time out on a large page but answer a small one.
 const PAGE_ATTEMPTS: u32 = 4;
+
+/// How long one attempt may take. The SDK itself repeats a request that
+/// fails with e.g. a 502 for up to 15 minutes, always with the same size.
+const PAGE_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub(crate) struct Options {
     /// Only these rooms; all joined rooms if empty.
@@ -220,8 +225,11 @@ pub(crate) async fn export(client: &Client, opts: &Options) -> anyhow::Result<(A
             let limit = opts.limit.map(|l| l.saturating_sub(events.len()));
             let (mut older, older_complete, older_error) = history(&old, limit).await;
             if older.is_empty()
-                && let Some(e) = older_error
+                && let Some(e) = &older_error
+                && is_forbidden(e)
             {
+                // Expected, e.g. after leaving the old room: nothing a later
+                // export could fetch.
                 warn!(
                     "{}: cannot export its predecessor {id}: {e:#}",
                     room.room_id()
@@ -432,14 +440,21 @@ async fn history(room: &Room, limit: Option<usize>) -> (Vec<Value>, bool, Option
     let mut events = Vec::new();
     let mut from = None;
     let mut error = None;
+    // Stays at what the server could answer, once it needed smaller pages.
+    let mut page_size = PAGE_SIZE;
     let complete = loop {
         let wanted = match limit {
             Some(limit) if events.len() >= limit => break false,
-            Some(limit) => PAGE_SIZE.min(u32::try_from(limit - events.len()).unwrap_or(PAGE_SIZE)),
-            None => PAGE_SIZE,
+            Some(limit) => page_size.min(u32::try_from(limit - events.len()).unwrap_or(page_size)),
+            None => page_size,
         };
         let page = match page(room, from.clone(), wanted).await {
-            Ok(page) => page,
+            Ok((page, answered)) => {
+                if answered < wanted {
+                    page_size = answered;
+                }
+                page
+            }
             Err(e) => {
                 warn!(
                     "{}: giving up after {} events: {e:#}",
@@ -468,20 +483,28 @@ async fn history(room: &Room, limit: Option<usize>) -> (Vec<Value>, bool, Option
 }
 
 /// One page of `room`'s history before `from`, retried with smaller pages.
-async fn page(room: &Room, from: Option<String>, limit: u32) -> anyhow::Result<Messages> {
+/// Also the page size that worked.
+async fn page(room: &Room, from: Option<String>, limit: u32) -> anyhow::Result<(Messages, u32)> {
     let mut limit = limit;
     let mut attempt = 1;
     loop {
         let mut options = MessagesOptions::backward();
         options.from = from.clone();
         options.limit = UInt::from(limit);
-        match room.messages(options).await {
-            Ok(page) => return Ok(page),
-            Err(e) if attempt < PAGE_ATTEMPTS => {
+        let result = match tokio::time::timeout(PAGE_TIMEOUT, room.messages(options)).await {
+            Ok(result) => result.map_err(anyhow::Error::from),
+            Err(_) => Err(anyhow::anyhow!(
+                "no usable answer within {}s",
+                PAGE_TIMEOUT.as_secs()
+            )),
+        };
+        match result {
+            Ok(page) => return Ok((page, limit)),
+            Err(e) if attempt < PAGE_ATTEMPTS && !is_forbidden(&e) => {
                 limit = (limit / 2).max(1);
                 let wait = Duration::from_secs(2u64.pow(attempt));
                 warn!(
-                    "{}: {e}; retrying in {}s with {limit} events",
+                    "{}: {e:#}; retrying in {}s with {limit} events",
                     room.room_id(),
                     wait.as_secs()
                 );
@@ -493,6 +516,15 @@ async fn page(room: &Room, from: Option<String>, limit: u32) -> anyhow::Result<M
             }
         }
     }
+}
+
+/// Whether the server refused a request for good, so that repeating it is
+/// no use.
+fn is_forbidden(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<matrix_sdk::Error>()
+        .and_then(matrix_sdk::Error::client_api_error_kind)
+        .is_some_and(|kind| matches!(kind, ErrorKind::Forbidden))
 }
 
 /// The room keys of `rooms` this device has (after the key backup download).
