@@ -103,7 +103,8 @@ before it imports.
 What was posted is kept per room in
 `$XDG_STATE_HOME/mnotify/<profile>/<user>/import/<room ID>.jsonl`. A second run
 continues after the last posted message, in the same room; older messages it
-never posted (e.g. after `--limit`) stay out.
+never posted (e.g. after `--limit`) stay out. A room that was upgraded since goes
+on in the room its predecessor was imported into.
 
 ### Rate limits
 

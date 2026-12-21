@@ -185,7 +185,7 @@ pub(crate) async fn pick(
     let earlier = if restart {
         None
     } else {
-        Progress::load(client, &room.room_id)?.target
+        Progress::load(client, room)?.target
     };
     let mut note = "";
     let target = match (into, earlier) {
@@ -452,7 +452,7 @@ async fn import_room(
     opts: &Options,
     report: &mut RoomReport,
 ) -> anyhow::Result<()> {
-    let mut progress = Progress::load(client, &room.room_id)?;
+    let mut progress = Progress::load(client, room)?;
     if opts.restart {
         progress.forget(opts.dry_run)?;
     }
@@ -909,13 +909,25 @@ struct Progress {
 }
 
 impl Progress {
-    fn load(client: &Client, room_id: &RoomId) -> anyhow::Result<Self> {
+    /// The progress of `room`; if it was imported before it was upgraded, that
+    /// of the room it replaced, which then goes on for the new one.
+    fn load(client: &Client, room: &ArchivedRoom) -> anyhow::Result<Self> {
         let user = client.user_id().context("not logged in")?;
-        let path = client.profile().state_file(
-            Path::new(user.as_str())
-                .join("import")
-                .join(format!("{room_id}.jsonl")),
-        )?;
+        let paths = std::iter::once(&room.room_id)
+            .chain(&room.predecessors)
+            .map(|id| {
+                client.profile().state_file(
+                    Path::new(user.as_str())
+                        .join("import")
+                        .join(format!("{id}.jsonl")),
+                )
+            })
+            .collect::<std::io::Result<Vec<_>>>()?;
+        let path = paths
+            .iter()
+            .find(|p| p.exists())
+            .unwrap_or(&paths[0])
+            .clone();
         let mut progress = Self {
             path,
             target: None,
