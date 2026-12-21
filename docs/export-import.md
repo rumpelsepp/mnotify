@@ -184,5 +184,6 @@ was upgraded since goes on in the room its predecessor was imported into.
 ### Rate limits
 
 Homeservers limit how fast an account may post (Synapse: `rc_message`), so a
-long history takes a while. On your own server, an admin can lift the limit for
+long history takes a while: `mn` waits as long as the server asks, and says so
+on the terminal. On your own server, an admin can lift the limit for
 the account (Synapse admin API: `override_ratelimit`).

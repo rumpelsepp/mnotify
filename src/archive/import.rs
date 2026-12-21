@@ -10,15 +10,18 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 use jiff::tz::TimeZone;
-use matrix_sdk::Room;
-use matrix_sdk::RoomState;
+use matrix_sdk::config::RequestConfig;
+use matrix_sdk::ruma::api::error::{ErrorKind, RetryAfter};
 use matrix_sdk::ruma::events::Mentions;
 use matrix_sdk::ruma::events::room::avatar::ImageInfo;
 use matrix_sdk::ruma::events::room::message::TextMessageEventContent;
+use matrix_sdk::ruma::time::SystemTime;
 use matrix_sdk::ruma::{OwnedEventId, OwnedRoomId, OwnedTransactionId, RoomId};
+use matrix_sdk::{HttpError, Room, RoomState};
 use matrix_sdk_crypto::olm::ExportedRoomKey;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -469,6 +472,13 @@ pub(crate) async fn import(
 /// Posted messages between two progress lines.
 const PROGRESS_EVERY: usize = 100;
 
+/// How long to wait when the homeserver rate-limits without saying how long.
+const RATE_LIMIT_WAIT: Duration = Duration::from_secs(30);
+
+/// Retries of a post that failed for another transient reason (network,
+/// server error), waiting 2, 4, 8, ... seconds.
+const TRANSIENT_RETRIES: u32 = 5;
+
 async fn import_room(
     client: &Client,
     archive: &Archive,
@@ -529,11 +539,14 @@ async fn import_room(
         return Ok(());
     }
 
+    let mut limiter = RateLimitNotice::default();
     let target = match target {
         Some(target) => target,
+        // Only a rate limit is retried: after other errors the room may
+        // have been created after all.
         None => {
-            let target = client
-                .create_room(NewRoom {
+            let target = persist(&mut limiter, 0, || {
+                client.create_room(NewRoom {
                     name: Some(
                         room.name
                             .clone()
@@ -545,7 +558,8 @@ async fn import_room(
                     public: false,
                     encrypted: room.is_encrypted,
                 })
-                .await?;
+            })
+            .await?;
             if let Some(avatar) = &room.avatar {
                 set_avatar(&target, archive, avatar).await;
             }
@@ -558,14 +572,17 @@ async fn import_room(
     report.target_room_id = Some(target.room_id().to_owned());
 
     for message in &messages[start..] {
-        let event_id = post(
-            &target,
-            archive,
-            room,
-            message,
-            &progress.posted,
-            &progress.run,
-        )
+        // Safe to repeat: the transaction ID makes the server post it once.
+        let event_id = persist(&mut limiter, TRANSIENT_RETRIES, || {
+            post(
+                &target,
+                archive,
+                room,
+                message,
+                &progress.posted,
+                &progress.run,
+            )
+        })
         .await
         .with_context(|| format!("cannot post {}", message.source_id))?;
         progress.record(&message.source_id, &event_id)?;
@@ -677,11 +694,116 @@ async fn post(
     // Nobody is notified: the names in front would match the legacy push
     // rules that look for display names in the body.
     content.insert("m.mentions".into(), json!({}));
+    // `persist` retries, so that it can say when the server rate-limits.
     let response = target
         .send_raw("m.room.message", Value::Object(content))
         .with_transaction_id(&txn_id)
+        .with_request_config(RequestConfig::new().disable_retry())
         .await?;
     Ok(response.response.event_id)
+}
+
+/// Why a request failed, as far as retrying it is concerned.
+enum Failure {
+    /// The homeserver rate-limits us, possibly saying for how long.
+    RateLimited(Option<Duration>),
+    /// Network trouble or a server error: may work on the next attempt.
+    Transient,
+    Permanent,
+}
+
+fn classify(error: &anyhow::Error) -> Failure {
+    let http = error.chain().find_map(|cause| {
+        cause
+            .downcast_ref::<matrix_sdk::Error>()
+            .and_then(|e| match e {
+                matrix_sdk::Error::Http(http) => Some(&**http),
+                _ => None,
+            })
+            .or_else(|| cause.downcast_ref::<HttpError>())
+    });
+    let Some(http) = http else {
+        return Failure::Permanent;
+    };
+    if let Some(ErrorKind::LimitExceeded(data)) = http.client_api_error_kind() {
+        return Failure::RateLimited(data.retry_after.as_ref().and_then(|r| match r {
+            RetryAfter::Delay(delay) => Some(*delay),
+            RetryAfter::DateTime(time) => time.duration_since(SystemTime::now()).ok(),
+        }));
+    }
+    match http {
+        HttpError::Reqwest(_) => Failure::Transient,
+        _ if http
+            .as_client_api_error()
+            .is_some_and(|e| e.status_code.is_server_error()) =>
+        {
+            Failure::Transient
+        }
+        _ => Failure::Permanent,
+    }
+}
+
+/// Says on the terminal that the homeserver rate-limits the import, but not
+/// for every message: under a tight limit, nearly each one waits a little.
+#[derive(Default)]
+struct RateLimitNotice {
+    last: Option<Instant>,
+}
+
+impl RateLimitNotice {
+    /// Minimum time between two notices about short waits.
+    const EVERY: Duration = Duration::from_secs(60);
+    /// A wait at least this long is always announced.
+    const LONG: Duration = Duration::from_secs(10);
+
+    fn waiting(&mut self, wait: Duration) {
+        info!("rate-limited, waiting {wait:?}");
+        if wait >= Self::LONG || self.last.is_none_or(|last| last.elapsed() >= Self::EVERY) {
+            terminal::progress(format_args!(
+                "    rate-limited by the server, waiting {}s (it limits how fast messages \
+                 can be posted)",
+                wait.as_secs_f64().ceil()
+            ));
+            self.last = Some(Instant::now());
+        }
+    }
+}
+
+/// Run `request` until it succeeds: when rate-limited, as often as it takes,
+/// after waiting as long as the server asks; after other transient failures
+/// up to `retries` times. Only for requests that are safe to repeat.
+async fn persist<T, E, F, Fut>(
+    limiter: &mut RateLimitNotice,
+    retries: u32,
+    mut request: F,
+) -> anyhow::Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T, E>>,
+    E: Into<anyhow::Error>,
+{
+    let mut failures = 0;
+    loop {
+        let error = match request().await {
+            Ok(value) => return Ok(value),
+            Err(e) => e.into(),
+        };
+        let wait = match classify(&error) {
+            Failure::RateLimited(wait) => {
+                let wait = wait.unwrap_or(RATE_LIMIT_WAIT);
+                limiter.waiting(wait);
+                wait
+            }
+            Failure::Transient if failures < retries => {
+                failures += 1;
+                let wait = Duration::from_secs(2u64.pow(failures));
+                warn!("{error:#}; retrying in {}s", wait.as_secs());
+                wait
+            }
+            Failure::Transient | Failure::Permanent => return Err(error),
+        };
+        tokio::time::sleep(wait).await;
+    }
 }
 
 /// Import the room keys of `rooms` into this account and, if it has one,
@@ -1045,7 +1167,7 @@ mod tests {
     use matrix_sdk::ruma::owned_room_id;
     use serde_json::{Value, json};
 
-    use super::{ArchivedRoom, matching, plan, remap};
+    use super::{ArchivedRoom, Failure, classify, matching, plan, remap};
 
     fn room(events: Vec<Value>) -> ArchivedRoom {
         ArchivedRoom {
@@ -1300,5 +1422,53 @@ mod tests {
             ),
             None
         );
+    }
+
+    /// An error as `send_raw` returns it for a response with this status and body.
+    fn response_error(status: u16, body: &str) -> anyhow::Error {
+        use matrix_sdk::ruma::api::EndpointError;
+        use matrix_sdk::ruma::api::client::uiaa::UiaaResponse;
+        use matrix_sdk::ruma::api::error::FromHttpResponseError;
+        use matrix_sdk::ruma::exports::http;
+
+        let response = http::Response::builder()
+            .status(status)
+            .body(body.as_bytes())
+            .unwrap();
+        let error = matrix_sdk::HttpError::Api(Box::new(FromHttpResponseError::Server(
+            UiaaResponse::from_http_response(response),
+        )));
+        anyhow::Error::from(matrix_sdk::Error::from(error)).context("cannot post $x")
+    }
+
+    #[test]
+    fn rate_limits_are_recognised_with_their_wait() {
+        let error = response_error(
+            429,
+            r#"{"errcode": "M_LIMIT_EXCEEDED", "error": "Too Many Requests", "retry_after_ms": 2500}"#,
+        );
+        assert!(matches!(
+            classify(&error),
+            Failure::RateLimited(Some(wait)) if wait == std::time::Duration::from_millis(2500)
+        ));
+        let error = response_error(
+            429,
+            r#"{"errcode": "M_LIMIT_EXCEEDED", "error": "slow down"}"#,
+        );
+        assert!(matches!(classify(&error), Failure::RateLimited(None)));
+    }
+
+    #[test]
+    fn server_errors_are_transient_and_client_errors_permanent() {
+        assert!(matches!(
+            classify(&response_error(502, "")),
+            Failure::Transient
+        ));
+        let forbidden = response_error(403, r#"{"errcode": "M_FORBIDDEN", "error": "no"}"#);
+        assert!(matches!(classify(&forbidden), Failure::Permanent));
+        assert!(matches!(
+            classify(&anyhow::anyhow!("not a request")),
+            Failure::Permanent
+        ));
     }
 }
