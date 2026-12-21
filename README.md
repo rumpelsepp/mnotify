@@ -265,9 +265,10 @@ $ mn -p new import mn-export-alice_….tar.zst.age
 Without a file name, `mn export` names the archive after the account and the
 time and writes it into the current directory, or into the directory given.
 The archive is a tar of JSON files (one per room) and the media, and can be
-unpacked without `mn`: `age -d mn-export-….tar.zst.age | zstd -d | tar x`.
-It holds the decrypted messages and the room keys, so keep it as safe as the
-account. Messages the account cannot decrypt stay encrypted in it; the report
+unpacked without `mn`: `age -d mn-export-….tar.zst.age | zstd -d | tar x`;
+[docs/archive-format.md](docs/archive-format.md) describes the format.
+The archive holds the decrypted messages and the room keys, so keep it as safe
+as the account. Messages the account cannot decrypt stay encrypted in it; the report
 counts them. A room that was upgraded to a new room version takes the history
 of the rooms it replaced along, as far as the account knows them; those are
 not exported on their own then. `--room` (repeatable) exports only some
