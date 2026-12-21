@@ -250,7 +250,7 @@ new_messages() {
 
     import_archive --into "$plain"
     assert_failure
-    assert_stderr --partial "not encrypted"
+    assert_regex "$(jq -r '.rooms[0].error' <<<"$output")" "not encrypted"
 }
 
 @test "--limit, --room, --into and --dry-run" {
@@ -294,10 +294,13 @@ new_messages() {
     run --separate-stderr mn_on n2 --json import "$archive" <<<"secret"
     assert_success
     new_room=$(jq -r '.rooms[0].target_room_id' <<<"$output")
-    assert_regex "$new_room" ':localhost:8449$'
+    assert_regex "$new_room" '^!'
 
     run --separate-stderr mn_on n2 --json messages --room "$new_room" --limit 100
     assert_success
     assert_equal "$(contents | jq length)" 5
     assert_equal "$(contents | jq -r '.[4].filename')" backup.log
+    # Posted there, by the new account.
+    assert_equal "$(jq -r '[.[] | select(.type == "m.room.message") | .sender] | unique | join(" ")' <<<"$output")" \
+        "$alice_far"
 }
