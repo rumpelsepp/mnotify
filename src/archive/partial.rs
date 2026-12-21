@@ -30,8 +30,8 @@ use serde::{Deserialize, Serialize};
 
 use super::export::RoomReport;
 use super::{
-    ArchivedRoom, HEADER_FILE, Header, IndexEntry, MEDIA_DIR, ROOM_KEYS_FILE, open_archive,
-    room_file,
+    ArchivedRoom, HEADER_FILE, Hashed, Header, IndexEntry, MEDIA_DIR, ROOM_KEYS_FILE, SUMS_FILE,
+    open_archive, room_file,
 };
 
 const SUFFIX: &str = ".partial";
@@ -303,6 +303,7 @@ impl Partial {
                 media.contains(name) && !downloaded.contains(name)
             })?;
         }
+        out.append_sums()?;
         if !content.replace && file.exists() {
             bail!("{} exists; pass --force to replace it", file.display());
         }
@@ -433,6 +434,8 @@ struct EncryptedTar {
     tmp: PathBuf,
     path: PathBuf,
     mtime: u64,
+    /// The content of `SHA256SUMS` for the files so far.
+    sums: String,
 }
 
 type Encoder = zstd::Encoder<'static, age::stream::StreamWriter<BufWriter<File>>>;
@@ -458,6 +461,7 @@ impl EncryptedTar {
             tmp: tmp.to_owned(),
             path: path.to_owned(),
             mtime: u64::try_from(jiff::Timestamp::now().as_second()).unwrap_or_default(),
+            sums: String::new(),
         })
     }
 
@@ -470,11 +474,21 @@ impl EncryptedTar {
         header.set_size(size);
         header.set_mode(0o600);
         header.set_mtime(self.mtime);
+        let mut data = Hashed::new(data);
         self.tar
             .as_mut()
             .context("the file is finished")?
-            .append_data(&mut header, name, data)
-            .with_context(|| format!("cannot write {}", self.tmp.display()))
+            .append_data(&mut header, name, &mut data)
+            .with_context(|| format!("cannot write {}", self.tmp.display()))?;
+        // The format of sha256sum.
+        self.sums.push_str(&format!("{}  {name}\n", data.sum()));
+        Ok(())
+    }
+
+    /// Add the hashes of all files so far.
+    fn append_sums(&mut self) -> anyhow::Result<()> {
+        let sums = std::mem::take(&mut self.sums);
+        self.append(SUMS_FILE, sums.as_bytes())
     }
 
     /// Take over the files of another tar whose names are `wanted`. Returns

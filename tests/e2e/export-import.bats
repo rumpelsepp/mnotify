@@ -143,9 +143,19 @@ new_messages() {
     assert_equal "$(jq -r '[.rooms[].media] | add' <<<"$output")" 3
     assert [ ! -e "$archive.partial" ]
 
+    import_archive --check
+    assert_success
+    assert_equal "$(jq -c '[.hashes, .rooms, .files]' <<<"$output")" "[true,3,3]"
     import_archive
     assert_success
     assert_equal "$(jq -r '[.rooms[].posted] | add' <<<"$output")" 9
+}
+
+@test "--check notices a damaged archive" {
+    export_archive >/dev/null
+    printf 'x' | dd of="$archive" bs=1 seek=2000 conv=notrunc 2>/dev/null
+    run mn_on n1 import "$archive" --check <<<"secret"
+    assert_failure
 }
 
 @test "--update adds what is new, and the import goes on from there" {

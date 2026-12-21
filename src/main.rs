@@ -204,6 +204,12 @@ enum Command {
         /// Do not ask before importing a room picked by NAME
         #[arg(short, long, requires = "name")]
         yes: bool,
+
+        /// Only check that the archive is intact; needs no login
+        #[arg(long, conflicts_with_all = [
+            "name", "room", "into", "limit", "no_keys", "restart", "dry_run",
+        ])]
+        check: bool,
     },
     /// Dump the latest messages of a room
     Messages {
@@ -494,6 +500,14 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
+    if let Command::Import {
+        file, check: true, ..
+    } = &args.command
+    {
+        let passphrase = terminal::read_passphrase(false)?;
+        return output::print(args.json, &archive::check(file, &passphrase)?);
+    }
+
     let client = create_client(&profile, &args.command).await?;
     // The default for every sync request, /v3/sync and sliding sync alike.
     client.set_presence(args.presence, None, false).await?;
@@ -753,6 +767,7 @@ async fn run(
             restart,
             dry_run,
             yes,
+            check: _,
         } => {
             let ask = name.is_some() && !yes && !dry_run;
             if ask && !std::io::stdin().is_terminal() {

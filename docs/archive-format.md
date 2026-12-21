@@ -1,6 +1,6 @@
 # The export archive format
 
-This describes the file `mn export` writes and `mn import` reads, version 1.
+This describes the file `mn export` writes and `mn import` reads, version 2.
 How to use the two commands is in [Export and import](export-import.md);
 the code is in [`src/archive/mod.rs`](../src/archive/mod.rs).
 
@@ -23,6 +23,9 @@ $ age -d mn-export-….tar.zst.age | zstd -d | tar x
 The archive holds decrypted messages, decrypted files and room keys. Its
 passphrase is the only protection, and an unpacked copy has none.
 
+age authenticates the whole file: decrypting it fails if a byte was changed or
+the end is missing. For an unpacked copy, there are [hashes](#sha256sums).
+
 The default name is `mn-export-<localpart>_<server>-<YYYYmmdd-HHMMSS>.tar.zst.age`
 in local time; anything but ASCII letters, digits, `.` and `-` in the user ID
 becomes `_`. The name has no meaning for the import.
@@ -35,6 +38,7 @@ becomes `_`. The name has no meaning for the import.
 | `rooms/<room ID>.json` | One room with its history; `/` in the room ID becomes `_` |
 | `room_keys.json` | The room keys; `[]` with `--no-keys` |
 | `media/<server>/<media ID>` | The file behind `mxc://<server>/<media ID>`; none with `--no-media` |
+| `SHA256SUMS` | The hashes of all the files above; always the last file |
 
 All JSON is UTF-8. Fields marked *optional* are left out if they are empty.
 
@@ -43,7 +47,7 @@ All JSON is UTF-8. Fields marked *optional* are left out if they are empty.
 ```json
 {
   "format": "mnotify-archive",
-  "version": 1,
+  "version": 2,
   "user_id": "@alice:example.org",
   "exported_at": "2026-12-15T15:50:30.123456789Z",
   "rooms": [
@@ -126,6 +130,26 @@ the server, not for this copy. To find the file of an event, take
 Thumbnails are not archived. A file that could not be downloaded is just
 missing; only the report of `mn export` counts those.
 
+### `SHA256SUMS`
+
+One line for each other file in the archive, also `archive.json`, in the format
+of `sha256sum`: the SHA-256 of the unencrypted file in hexadecimal, two spaces,
+its path.
+
+```
+4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945  room_keys.json
+```
+
+Every read of an archive by `mn` checks it, `mn import --check` does nothing
+else. In the directory of an unpacked archive:
+
+```
+$ sha256sum --check --quiet SHA256SUMS
+```
+
+The hashes protect against damage. Against tampering, only the passphrase does:
+who can change an unpacked copy can change its `SHA256SUMS` as well.
+
 ## Incomplete rooms
 
 `complete` is false if
@@ -155,8 +179,14 @@ undecryptable messages and missing files, `missing_predecessors` and
 
 ## Versions
 
-`mn import` refuses another `format` or `version` than its own. Within a
-version
+| Version | Written by | Change |
+|---|---|---|
+| 1 | `mn` up to 0.4.2 | |
+| 2 | later `mn` | `SHA256SUMS` added |
+
+`mn` reads all versions up to its own and refuses newer ones, and another
+`format`. `mn export --update` turns an older archive into one of the current
+version. Within a version
 
 - new JSON fields may be added; unknown ones are ignored, and `mn` still reads
   archives without them,
@@ -169,8 +199,8 @@ Anything else needs a new version.
 What `mn import` needs from an archive another program wrote:
 
 - **Paths** exactly as above, without a leading `./`, and `archive.json` as the
-  very first entry. The order of the others does not matter; directory entries
-  are skipped.
+  very first entry. The order of the others does not matter, except that
+  `SHA256SUMS` has to be the last one; directory entries are skipped.
 - **`archive.json`**: `format`, `version`, `user_id` and `exported_at`.
 - **Rooms**: all fields but the optional ones, `name` and `topic`. Leave
   optional fields out instead of setting them to null.
@@ -186,11 +216,14 @@ What `mn import` needs from an archive another program wrote:
     `sender` of the original.
 - **`room_keys.json`** may be missing. Only keys of the imported rooms and their
   `predecessors` are taken.
+- **`SHA256SUMS`** is required in version 2 and has to list all other files. An
+  archive without it is one of version 1.
 
 In a directory with these files (list only those that exist):
 
 ```
-$ tar c archive.json rooms room_keys.json media | zstd | age -p > archive.tar.zst.age
+$ find archive.json rooms room_keys.json media -type f -exec sha256sum {} + > SHA256SUMS
+$ tar c archive.json rooms room_keys.json media SHA256SUMS | zstd | age -p > archive.tar.zst.age
 ```
 
 ## Examples

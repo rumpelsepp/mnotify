@@ -6,7 +6,7 @@
 //! encrypted with age and a passphrase (scrypt), so it can be unpacked
 //! without mn, too: `age -d archive.tar.zst.age | zstd -d | tar x`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read};
 use std::os::unix::fs::OpenOptionsExt;
@@ -19,8 +19,10 @@ use matrix_sdk::ruma::{OwnedRoomId, OwnedUserId, RoomId, UserId};
 use matrix_sdk_crypto::olm::ExportedRoomKey;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use crate::client::Client;
+use crate::output::Output;
 
 pub(crate) mod export;
 pub(crate) mod import;
@@ -28,11 +30,12 @@ pub(crate) mod partial;
 mod update;
 
 const FORMAT: &str = "mnotify-archive";
-const VERSION: u32 = 1;
+/// Version 2 added `SHA256SUMS`; version 1 is still read.
+const VERSION: u32 = 2;
 
 /// The content of an archive file: a tar with `archive.json` (`Header`)
-/// first, then `rooms/<room id>.json`, `room_keys.json` and
-/// `media/<server>/<media id>`.
+/// first, then `rooms/<room id>.json`, `room_keys.json`,
+/// `media/<server>/<media id>` and `SHA256SUMS`.
 #[derive(Deserialize)]
 pub(crate) struct Archive {
     /// Always `mnotify-archive`.
@@ -79,6 +82,8 @@ const HEADER_FILE: &str = "archive.json";
 const ROOM_KEYS_FILE: &str = "room_keys.json";
 const ROOMS_DIR: &str = "rooms/";
 const MEDIA_DIR: &str = "media/";
+/// The SHA-256 hashes of all other files, in the format of `sha256sum`.
+const SUMS_FILE: &str = "SHA256SUMS";
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct ArchivedRoom {
@@ -167,7 +172,7 @@ fn open_archive(path: &Path, passphrase: &str) -> anyhow::Result<impl Read + use
     Ok(zstd::Decoder::new(reader)?)
 }
 
-/// A file in the tar, besides `archive.json`.
+/// A file in the tar, besides `archive.json` and `SHA256SUMS`.
 enum ArchiveFile {
     Room,
     RoomKeys,
@@ -175,14 +180,16 @@ enum ArchiveFile {
     Media(String),
 }
 
-/// Go through all files of the unencrypted tar. Returns what `archive.json`
-/// says.
+/// Go through all files of the unencrypted tar and check their hashes.
+/// Returns what `archive.json` says.
 fn walk(
     reader: impl Read,
     mut visit: impl FnMut(ArchiveFile, &mut dyn Read) -> anyhow::Result<()>,
 ) -> anyhow::Result<Archive> {
     let mut tar = tar::Archive::new(reader);
     let mut archive: Option<Archive> = None;
+    let mut hashes = HashMap::new();
+    let mut checked = false;
     for entry in tar.entries()? {
         let mut entry = entry?;
         let kind = entry.header().entry_type();
@@ -195,9 +202,18 @@ fn walk(
             .context("a file name is not UTF-8")?
             .to_owned();
         anyhow::ensure!(kind.is_file(), "{path} is not a regular file");
+        anyhow::ensure!(!checked, "{path} comes after {SUMS_FILE}");
+        if path == SUMS_FILE {
+            let mut sums = String::new();
+            entry.read_to_string(&mut sums)?;
+            check_sums(&sums, &hashes)?;
+            checked = true;
+            continue;
+        }
+        let mut data = Hashed::new(entry);
         if archive.is_none() {
             anyhow::ensure!(path == HEADER_FILE, "{HEADER_FILE} does not come first");
-            let header: Archive = serde_json::from_reader(BufReader::new(&mut entry))
+            let header: Archive = serde_json::from_reader(BufReader::new(&mut data))
                 .with_context(|| format!("cannot read {HEADER_FILE}"))?;
             anyhow::ensure!(
                 header.format == FORMAT && (1..=VERSION).contains(&header.version),
@@ -216,12 +232,139 @@ fn walk(
             } else {
                 bail!("unexpected file {path}");
             };
-            visit(file, &mut entry).with_context(|| format!("cannot read {path}"))?;
+            visit(file, &mut data).with_context(|| format!("cannot read {path}"))?;
         }
+        io::copy(&mut data, &mut io::sink())?;
+        hashes.insert(path, data.sum());
     }
     // To the very end: age only notices there that a file was cut short.
     io::copy(&mut tar.into_inner(), &mut io::sink())?;
-    archive.context("the archive is empty")
+    let archive = archive.context("the archive is empty")?;
+    anyhow::ensure!(checked || archive.version < 2, "{SUMS_FILE} is missing");
+    Ok(archive)
+}
+
+/// Compare the content of `SHA256SUMS` with the `hashes` of the files.
+fn check_sums(sums: &str, hashes: &HashMap<String, String>) -> anyhow::Result<()> {
+    let mut listed = 0;
+    for line in sums.lines() {
+        let (sum, path) = line
+            .split_once("  ")
+            .with_context(|| format!("invalid line in {SUMS_FILE}: {line}"))?;
+        match hashes.get(path) {
+            Some(hash) if hash == sum => listed += 1,
+            Some(_) => bail!("{path} is damaged: its hash is not the one in {SUMS_FILE}"),
+            None => bail!("{path} is missing"),
+        }
+    }
+    anyhow::ensure!(
+        listed == hashes.len(),
+        "{} files are not in {SUMS_FILE}",
+        hashes.len().abs_diff(listed)
+    );
+    Ok(())
+}
+
+/// Hashes what is read through it.
+struct Hashed<R> {
+    inner: R,
+    hasher: Sha256,
+}
+
+impl<R: Read> Hashed<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            hasher: Sha256::new(),
+        }
+    }
+
+    /// The SHA-256 of what was read, in hexadecimal.
+    fn sum(self) -> String {
+        self.hasher
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+}
+
+impl<R: Read> Read for Hashed<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.hasher.update(&buf[..n]);
+        Ok(n)
+    }
+}
+
+/// The result of `mn import --check`.
+#[derive(Serialize)]
+pub(crate) struct CheckReport {
+    user_id: OwnedUserId,
+    exported_at: String,
+    /// Whether the archive has hashes; those of version 1 have none.
+    hashes: bool,
+    rooms: usize,
+    /// Rooms the export could not get in full, see `ArchivedRoom::complete`.
+    incomplete_rooms: usize,
+    events: usize,
+    files: usize,
+    room_keys: usize,
+}
+
+impl Output for CheckReport {
+    fn human(&self) -> String {
+        format!(
+            "OK: archive of {}, exported at {}\n\
+             {} rooms ({} incomplete), {} events, {} files, {} room keys\n{}",
+            self.user_id,
+            self.exported_at,
+            self.rooms,
+            self.incomplete_rooms,
+            self.events,
+            self.files,
+            self.room_keys,
+            if self.hashes {
+                "the encryption and all SHA-256 hashes are intact"
+            } else {
+                "the encryption is intact; the archive is from an older mn and has no hashes"
+            }
+        )
+    }
+}
+
+/// Read all of the archive `path` and check that it is intact. Holds only one
+/// room at a time in memory.
+pub(crate) fn check(path: &Path, passphrase: &str) -> anyhow::Result<CheckReport> {
+    let (mut rooms, mut incomplete_rooms, mut events) = (0, 0, 0);
+    let (mut files, mut room_keys) = (0, 0);
+    let archive = walk(open_archive(path, passphrase)?, |file, reader| {
+        match file {
+            ArchiveFile::Room => {
+                let room: ArchivedRoom = serde_json::from_reader(BufReader::new(reader))?;
+                rooms += 1;
+                incomplete_rooms += usize::from(!room.complete || !room.errors.is_empty());
+                events += room.events.len();
+            }
+            ArchiveFile::RoomKeys => {
+                let keys: Vec<ExportedRoomKey> = serde_json::from_reader(BufReader::new(reader))?;
+                room_keys = keys.len();
+            }
+            ArchiveFile::Media(_) => files += 1,
+        }
+        Ok(())
+    })
+    .with_context(|| format!("{} is damaged", path.display()))?;
+    Ok(CheckReport {
+        user_id: archive.user_id,
+        exported_at: archive.exported_at,
+        hashes: archive.version >= 2,
+        rooms,
+        incomplete_rooms,
+        events,
+        files,
+        room_keys,
+    })
 }
 
 /// `archive.json`: what the archive is and an index of its rooms with their
@@ -481,6 +624,10 @@ mod tests {
         assert_eq!(archive.rooms[0].events, room("!a:example.org").events);
         assert_eq!(archive.media[URI], b"plain file");
         assert!(archive.room_keys.is_empty());
+
+        let report = check(&file, "secret").unwrap();
+        assert!(report.hashes);
+        assert_eq!((report.rooms, report.events, report.files), (2, 2, 1));
     }
 
     #[test]
@@ -590,9 +737,71 @@ mod tests {
         let last = bad.len() - 1;
         bad[last] ^= 1;
         fs::write(&file, &bad).unwrap();
-        assert!(Archive::read(&file, "secret").is_err());
+        assert!(check(&file, "secret").is_err());
 
         fs::write(&file, &good[..good.len() - 1]).unwrap();
-        assert!(Archive::read(&file, "secret").is_err());
+        assert!(check(&file, "secret").is_err());
+    }
+
+    /// An unencrypted tar with these files.
+    fn tar_of(files: &[(&str, &str)]) -> Vec<u8> {
+        let mut tar = tar::Builder::new(Vec::new());
+        for (path, data) in files {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            tar.append_data(&mut header, path, data.as_bytes()).unwrap();
+        }
+        tar.into_inner().unwrap()
+    }
+
+    #[test]
+    fn the_hashes_have_to_match_the_files() {
+        let header = |version| {
+            serde_json::json!({
+                "format": FORMAT,
+                "version": version,
+                "user_id": "@alice:example.org",
+                "exported_at": "",
+            })
+            .to_string()
+        };
+        let sum = |data: &str| {
+            let mut data = Hashed::new(data.as_bytes());
+            io::copy(&mut data, &mut io::sink()).unwrap();
+            data.sum()
+        };
+        assert_eq!(
+            sum(""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        let unpack = |files: &[(&str, &str)]| {
+            Archive::unpack(tar_of(files).as_slice(), true)
+                .map(|_| ())
+                .map_err(|e| format!("{e:#}"))
+        };
+
+        // Older archives have none.
+        let v1 = header(1);
+        unpack(&[(HEADER_FILE, &v1), ("media/x/1", "a")]).unwrap();
+        let v2 = header(2);
+        let header_sum = format!("{}  {HEADER_FILE}\n", sum(&v2));
+        let sums = format!("{header_sum}{}  media/x/1\n", sum("a"));
+        unpack(&[(HEADER_FILE, &v2), ("media/x/1", "a"), (SUMS_FILE, &sums)]).unwrap();
+
+        let error = |files: &[(&str, &str)]| unpack(files).unwrap_err();
+        assert!(error(&[(HEADER_FILE, &v2)]).contains("SHA256SUMS is missing"));
+        assert!(
+            error(&[(HEADER_FILE, &v2), ("media/x/1", "b"), (SUMS_FILE, &sums)])
+                .contains("media/x/1 is damaged")
+        );
+        assert!(error(&[(HEADER_FILE, &v2), (SUMS_FILE, &sums)]).contains("media/x/1 is missing"));
+        assert!(
+            error(&[
+                (HEADER_FILE, &v2),
+                ("media/x/1", "a"),
+                (SUMS_FILE, &header_sum)
+            ])
+            .contains("not in SHA256SUMS")
+        );
     }
 }

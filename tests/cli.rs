@@ -247,3 +247,18 @@ fn json_flag_works_after_the_subcommand() {
         .assert()
         .success();
 }
+
+#[test]
+fn an_archive_is_checked_without_a_login() {
+    let dir = temp_dir("check");
+    let file = dir.join("a.tar.zst.age");
+    std::fs::write(&file, "no archive").unwrap();
+    isolated(&dir)
+        .arg("import")
+        .arg(&file)
+        .arg("--check")
+        .write_stdin("secret\n")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("is not an age file"));
+}

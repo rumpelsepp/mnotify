@@ -67,6 +67,18 @@ The messages of one room at a time are held in memory, and one file. An update
 also holds the messages (not the files) of the archive in memory, and an import
 the whole archive.
 
+### Checking an archive
+
+```
+$ mn import mn-export-alice_….tar.zst.age --check    # asks for its passphrase
+OK: archive of @alice:example.org, exported at 2026-12-15T15:50:30Z
+42 rooms (1 incomplete), 123456 events, 789 files, 3210 room keys
+the encryption and all SHA-256 hashes are intact
+```
+
+This reads the whole archive, without a login or the network, and fails if a
+part of it is damaged or missing. Import and update check it, too.
+
 ### Upgraded rooms
 
 A room that was upgraded to a new room version takes the history of the rooms
@@ -141,6 +153,7 @@ room is only imported into an encrypted one.
 | `--limit <N>` | Only the latest N messages per room |
 | `--no-keys` | Do not import the room keys |
 | `--dry-run` | Change nothing, only show what would be imported |
+| `--check` | Only check that the archive is intact, see [above](#checking-an-archive) |
 | `--restart` | Forget an earlier import and start over, in a new room unless `--into` |
 | `--yes` | Do not ask before importing a room picked by name |
 
