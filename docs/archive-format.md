@@ -1,7 +1,7 @@
 # The export archive format
 
 This describes the file `mn export` writes and `mn import` reads, version 1.
-How to use the two commands is in the [README](../README.md#export-and-import);
+How to use the two commands is in [Export and import](export-import.md);
 the code is in [`src/archive/mod.rs`](../src/archive/mod.rs).
 
 ## Container
