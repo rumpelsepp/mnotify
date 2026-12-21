@@ -95,6 +95,9 @@ pub(crate) struct ArchivedRoom {
     /// a failing server cut it short, and no room it was upgraded from is
     /// missing, as the account cannot read it or another room has it.
     pub(crate) complete: bool,
+    /// What the server failed to deliver, also keys and members.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) errors: Vec<String>,
     /// The timeline, oldest first, decrypted where the keys were there.
     pub(crate) events: Vec<Value>,
 }
@@ -379,6 +382,7 @@ mod tests {
                 avatar: None,
                 predecessors: Vec::new(),
                 complete: true,
+                errors: Vec::new(),
                 events: vec![serde_json::json!({"type": "m.room.message"})],
             });
         }

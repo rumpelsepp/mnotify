@@ -266,6 +266,8 @@ new_messages() {
     target=$(mn_on n1 room create --name target)
     import_archive --into "$target" --dry-run
     assert_success
+    assert_stderr --partial "does not have its whole history"
+    assert_equal "$(jq -r '.rooms[0].archive_complete' <<<"$output")" false
     assert_equal "$(jq -r '.rooms[0].target_room_id' <<<"$output")" "$target"
     assert_equal "$(jq -r '.rooms[0].messages' <<<"$output")" 3
     assert_equal "$(jq -r '.rooms[0].posted' <<<"$output")" 0

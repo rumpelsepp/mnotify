@@ -442,6 +442,7 @@ pub(crate) async fn export(client: &Client, opts: &Options) -> anyhow::Result<(A
             is_encrypted: encrypted,
             members,
             complete,
+            errors: room_report.errors.clone(),
             predecessors: room_report.predecessors.clone(),
             events,
         });

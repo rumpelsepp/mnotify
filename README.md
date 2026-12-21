@@ -295,7 +295,9 @@ uploaded again (archived without files, they link to the originals as long as
 the old server has them). Reactions, other room state and undecryptable
 messages are left out. The room keys go into the account and its
 key backup (`--no-keys` skips them): with them, the new account can read the
-old rooms if it joins them.
+old rooms if it joins them. If a room is not complete in the archive (see
+above; also after `mn export --limit`), the import warns before it posts
+anything.
 
 To move a single room, name it: `mn import <file> "Bob"` finds the archived
 room of that name (for a direct chat, the other person; a part of the name

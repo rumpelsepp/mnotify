@@ -732,6 +732,8 @@ async fn run(
                 }
                 room = vec![pick.room_id];
                 into = pick.target;
+            } else {
+                archive::import::warn_incomplete(&archive, &room)?;
             }
             let opts = archive::import::Options {
                 rooms: room,

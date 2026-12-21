@@ -67,6 +67,9 @@ pub(crate) struct RoomReport {
     posted: usize,
     /// Messages that stayed encrypted in the archive; they are left out.
     undecryptable: usize,
+    /// Whether the archive has the whole history of the room, and the export
+    /// got its keys and members, too.
+    archive_complete: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
 }
@@ -256,6 +259,9 @@ pub(crate) async fn pick(
         room.room_id,
         room.events.len()
     );
+    if let Some(why) = incomplete(room) {
+        summary.push_str(&format!("warning: {why}\n"));
+    }
     for event in samples(&room.events) {
         let raw = serde_json::value::to_raw_value(event)?;
         summary.push_str(&format!("    {}\n", output::event_line(&raw, false)));
@@ -343,26 +349,54 @@ fn listing<'a>(rooms: impl Iterator<Item = (String, &'a RoomId)>) -> String {
         .join(", ")
 }
 
+/// The rooms of `archive` with these IDs, also by that of a room they were
+/// upgraded from; all if there are none.
+fn select<'a>(archive: &'a Archive, ids: &[OwnedRoomId]) -> anyhow::Result<Vec<&'a ArchivedRoom>> {
+    if ids.is_empty() {
+        return Ok(archive.rooms.iter().collect());
+    }
+    ids.iter()
+        .map(|id| {
+            archive
+                .rooms
+                .iter()
+                .find(|r| r.room_id == *id || r.predecessors.contains(id))
+                .with_context(|| format!("{id} is not in the archive"))
+        })
+        .collect()
+}
+
+/// What `archive` lacks of `room`, if anything.
+fn incomplete(room: &ArchivedRoom) -> Option<String> {
+    let errors = room.errors.join("; ");
+    match (room.complete, errors.is_empty()) {
+        (true, true) => None,
+        (false, true) => Some("the archive does not have its whole history".to_owned()),
+        (true, false) => Some(format!("the export of this room was incomplete: {errors}")),
+        (false, false) => Some(format!(
+            "the archive does not have its whole history: {errors}"
+        )),
+    }
+}
+
+/// Warn about the rooms to import that are not complete in `archive`; for a
+/// room picked by name, `Pick::summary` does.
+pub(crate) fn warn_incomplete(archive: &Archive, ids: &[OwnedRoomId]) -> anyhow::Result<()> {
+    for room in select(archive, ids)? {
+        if let Some(why) = incomplete(room) {
+            eprintln!("warning: {} ({}): {why}", room.display_name, room.room_id);
+        }
+    }
+    Ok(())
+}
+
 pub(crate) async fn import(
     client: &Client,
     mut archive: Archive,
     opts: &Options,
 ) -> anyhow::Result<Report> {
     let room_keys = std::mem::take(&mut archive.room_keys);
-    let rooms: Vec<&ArchivedRoom> = if opts.rooms.is_empty() {
-        archive.rooms.iter().collect()
-    } else {
-        opts.rooms
-            .iter()
-            .map(|id| {
-                archive
-                    .rooms
-                    .iter()
-                    .find(|r| r.room_id == *id || r.predecessors.contains(id))
-                    .with_context(|| format!("{id} is not in the archive"))
-            })
-            .collect::<anyhow::Result<_>>()?
-    };
+    let rooms = select(&archive, &opts.rooms)?;
     if opts.into.is_some() && rooms.len() != 1 {
         bail!(
             "--into takes the messages of one room, the archive has {}; pick it with --room",
@@ -397,6 +431,7 @@ pub(crate) async fn import(
             posted_before: 0,
             posted: 0,
             undecryptable: plan.undecryptable,
+            archive_complete: incomplete(room).is_none(),
             error: None,
         };
         let result = import_room(client, &archive, room, plan.messages, opts, &mut report).await;
@@ -980,6 +1015,7 @@ mod tests {
             avatar: None,
             predecessors: Vec::new(),
             complete: true,
+            errors: Vec::new(),
             events,
         }
     }
