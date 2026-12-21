@@ -689,7 +689,7 @@ async fn run(
             let failed = report.failed();
             if failed > 0 {
                 bail!(
-                    "{} was written, but the history of {failed} rooms is incomplete; \
+                    "{} was written, but {failed} rooms are incomplete; \
                      export them again later with --room",
                     report.file.display()
                 );

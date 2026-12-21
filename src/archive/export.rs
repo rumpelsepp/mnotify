@@ -8,7 +8,7 @@ use std::time::Duration;
 use anyhow::Context;
 use matrix_sdk::deserialized_responses::RawAnySyncOrStrippedState;
 use matrix_sdk::media::{MediaFormat, MediaRequestParameters};
-use matrix_sdk::room::{Messages, MessagesOptions};
+use matrix_sdk::room::{Messages, MessagesOptions, RoomMember};
 use matrix_sdk::ruma::api::error::ErrorKind;
 use matrix_sdk::ruma::events::StateEventType;
 use matrix_sdk::ruma::events::room::MediaSource;
@@ -58,9 +58,9 @@ pub(crate) struct RoomReport {
     /// The rooms it was upgraded from, newest first; their history is in it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     predecessors: Vec<OwnedRoomId>,
-    /// Why the history has a gap, if the server failed to deliver it.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    error: Option<String>,
+    /// What the server failed to deliver; empty if nothing is missing.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    errors: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -98,9 +98,10 @@ impl Output for Report {
                 room.events.to_string(),
                 room.undecryptable.to_string(),
                 files,
-                match room.error {
-                    Some(_) => "no (failed)".into(),
-                    None => output::yes_no(room.complete).into(),
+                if room.errors.is_empty() {
+                    output::yes_no(room.complete).into()
+                } else {
+                    "no (failed)".into()
                 },
             ]);
         }
@@ -112,9 +113,9 @@ written to {}",
             self.file.display()
         );
         for room in &self.rooms {
-            if let Some(error) = &room.error {
+            for error in &room.errors {
                 out.push_str(&format!(
-                    "\n{} ({}): history incomplete: {error}",
+                    "\n{} ({}): incomplete: {error}",
                     room.name, room.room_id
                 ));
             }
@@ -124,9 +125,9 @@ written to {}",
 }
 
 impl Report {
-    /// Rooms whose history the server failed to deliver in full.
+    /// Rooms the server failed to deliver in full.
     pub(crate) fn failed(&self) -> usize {
-        self.rooms.iter().filter(|r| r.error.is_some()).count()
+        self.rooms.iter().filter(|r| !r.errors.is_empty()).count()
     }
 }
 
@@ -183,12 +184,26 @@ pub(crate) async fn export(client: &Client, opts: &Options) -> anyhow::Result<(A
         }
         progress(format_args!("[{}/{total}] {name}", i + 1));
         done.insert(room.room_id().to_owned());
-        let encrypted = room.latest_encryption_state().await?.is_encrypted();
-        if encrypted && backup {
-            download_room_keys(client, room.room_id()).await?;
+        let mut errors = Vec::new();
+        let encrypted = match room.latest_encryption_state().await {
+            Ok(state) => state.is_encrypted(),
+            Err(e) => {
+                warn!("{}: cannot tell if it is encrypted: {e}", room.room_id());
+                errors.push(format!("cannot tell if it is encrypted: {e}"));
+                // The import must not post it in the clear by mistake.
+                true
+            }
+        };
+        if encrypted
+            && backup
+            && let Err(e) = download_room_keys(client, room.room_id()).await
+        {
+            warn!("{e:#}");
+            errors.push(format!("{e:#}"));
         }
         key_rooms.insert(room.room_id().to_owned());
-        let (mut events, mut complete, mut error) = history(room, opts.limit).await;
+        let (mut events, mut complete, error) = history(room, opts.limit).await;
+        errors.extend(error.map(|e| format!("{e:#}")));
 
         // The rooms this one was upgraded from, newest first, as far as the
         // account can read them; their history comes before this one's.
@@ -217,10 +232,11 @@ pub(crate) async fn export(client: &Client, opts: &Options) -> anyhow::Result<(A
                 && old
                     .latest_encryption_state()
                     .await
-                    .is_ok_and(|s| s.is_encrypted())
+                    .map_or(true, |s| s.is_encrypted())
                 && let Err(e) = download_room_keys(client, &id).await
             {
                 warn!("{}: {e:#}", room.room_id());
+                errors.push(format!("{e:#}"));
             }
             let limit = opts.limit.map(|l| l.saturating_sub(events.len()));
             let (mut older, older_complete, older_error) = history(&old, limit).await;
@@ -239,7 +255,7 @@ pub(crate) async fn export(client: &Client, opts: &Options) -> anyhow::Result<(A
             older.append(&mut events);
             events = older;
             complete &= older_complete;
-            error = error.or(older_error);
+            errors.extend(older_error.map(|e| format!("{e:#}")));
             key_rooms.insert(id.clone());
             done.insert(id);
             predecessors.push(old.clone());
@@ -269,7 +285,7 @@ pub(crate) async fn export(client: &Client, opts: &Options) -> anyhow::Result<(A
                 .iter()
                 .map(|p| p.room_id().to_owned())
                 .collect(),
-            error: error.map(|e| format!("{e:#}")),
+            errors,
         };
         if opts.media {
             for (uri, source) in events.iter().filter_map(media_source) {
@@ -302,18 +318,15 @@ pub(crate) async fn export(client: &Client, opts: &Options) -> anyhow::Result<(A
 
         // Newest first, so a current display name wins over an older one.
         let mut members = std::collections::BTreeMap::new();
-        for member in room.members(RoomMemberships::empty()).await? {
+        let current_members = members_of(room, &mut room_report.errors).await;
+        for member in current_members {
             members.insert(
                 member.user_id().to_string(),
                 member.display_name().map(ToOwned::to_owned),
             );
         }
         for r in &predecessors {
-            let old_members = r
-                .members(RoomMemberships::empty())
-                .await
-                .inspect_err(|e| warn!("cannot read the members of {}: {e}", r.room_id()))
-                .unwrap_or_default();
+            let old_members = members_of(r, &mut room_report.errors).await;
             for member in old_members {
                 members
                     .entry(member.user_id().to_string())
@@ -337,8 +350,8 @@ pub(crate) async fn export(client: &Client, opts: &Options) -> anyhow::Result<(A
         if opts.media {
             summary.push_str(&format!(", {} files", room_report.media));
         }
-        if room_report.error.is_some() {
-            summary.push_str(", history incomplete (see the report)");
+        if !room_report.errors.is_empty() {
+            summary.push_str(", incomplete (see the report)");
         }
         progress(format_args!("    {summary}"));
         report.rooms.push(room_report);
@@ -421,6 +434,26 @@ fn older_rooms(client: &Client, room: &Room) -> Vec<OwnedRoomId> {
         older.push(previous.room_id);
     }
     older
+}
+
+/// The members of `room`, also those who left; if the server does not deliver
+/// them, those known from the sync. That is an error for the report, unless
+/// the server refuses, as it may for a room the account has left.
+async fn members_of(room: &Room, errors: &mut Vec<String>) -> Vec<RoomMember> {
+    match room.members(RoomMemberships::empty()).await {
+        Ok(members) => members,
+        Err(e) => {
+            let e = anyhow::Error::from(e)
+                .context(format!("cannot read the members of {}", room.room_id()));
+            warn!("{e:#}");
+            if !is_forbidden(&e) {
+                errors.push(format!("{e:#}"));
+            }
+            room.members_no_sync(RoomMemberships::empty())
+                .await
+                .unwrap_or_default()
+        }
+    }
 }
 
 async fn download_room_keys(client: &Client, room_id: &RoomId) -> anyhow::Result<()> {

@@ -274,9 +274,10 @@ files are held in memory until the archive is written; with a lot of large
 files, export without them. On a terminal, `mn export` prints its progress
 room by room to stderr. If the homeserver fails to deliver a room's history
 (e.g. it times out backfilling a large federated room), `mn` retries with
-smaller pages, then keeps what it got, goes on with the next room, and
-finally names the incomplete rooms and exits non-zero; export those again
-later with `--room`.
+smaller pages, then keeps what it got and goes on with the next room; the
+same goes for a room's keys and its member list. Finally it names the
+incomplete rooms and exits non-zero; export those again later with `--room`
+(and import them with `--restart` if you imported the incomplete ones).
 
 `mn import` creates a room per archived room (same name, topic and
 encryption, and the avatar of a group room), with only you in it; invite
