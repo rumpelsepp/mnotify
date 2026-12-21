@@ -35,6 +35,61 @@ const PAGE_ATTEMPTS: u32 = 4;
 /// fails with e.g. a 502 for up to 15 minutes, always with the same size.
 const PAGE_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// Good pages in a row before a reduced page size is doubled.
+const GROW_AFTER: u32 = 5;
+
+/// The page size for the history of one room. It stays at what the server
+/// could answer and grows again after some good pages: the failure may have
+/// been a short outage. Each time that turns out wrong, the next try waits
+/// twice as long, as every failed attempt can cost a minute.
+struct PageSize {
+    size: u32,
+    /// Pages answered in a row at this size.
+    good: u32,
+    /// How many of them it takes to double the size.
+    grow_after: u32,
+    /// Whether the last change was to double it, and it is not proven yet.
+    grown: bool,
+}
+
+impl PageSize {
+    fn new() -> Self {
+        Self {
+            size: PAGE_SIZE,
+            good: 0,
+            grow_after: GROW_AFTER,
+            grown: false,
+        }
+    }
+
+    /// The server was asked for `wanted` events and could answer `answered`.
+    fn update(&mut self, wanted: u32, answered: u32) {
+        if answered < wanted {
+            if self.grown {
+                self.grow_after = self.grow_after.saturating_mul(2);
+            }
+            self.size = answered;
+            self.good = 0;
+            self.grown = false;
+            return;
+        }
+        self.good += 1;
+        if self.good < self.grow_after {
+            return;
+        }
+        self.good = 0;
+        if self.grown {
+            // The server can do this size; a later failure is a new outage.
+            self.grown = false;
+            self.grow_after = GROW_AFTER;
+        }
+        if self.size < PAGE_SIZE {
+            self.size = (self.size * 2).min(PAGE_SIZE);
+            self.grown = true;
+        }
+    }
+}
+
 pub(crate) struct Options {
     /// Only these rooms; all joined rooms if empty.
     pub(crate) rooms: Vec<OwnedRoomId>,
@@ -473,19 +528,19 @@ async fn history(room: &Room, limit: Option<usize>) -> (Vec<Value>, bool, Option
     let mut events = Vec::new();
     let mut from = None;
     let mut error = None;
-    // Stays at what the server could answer, once it needed smaller pages.
-    let mut page_size = PAGE_SIZE;
+    let mut page_size = PageSize::new();
     let complete = loop {
         let wanted = match limit {
             Some(limit) if events.len() >= limit => break false,
-            Some(limit) => page_size.min(u32::try_from(limit - events.len()).unwrap_or(page_size)),
-            None => page_size,
+            Some(limit) => {
+                let left = u32::try_from(limit - events.len()).unwrap_or(PAGE_SIZE);
+                page_size.size.min(left)
+            }
+            None => page_size.size,
         };
         let page = match page(room, from.clone(), wanted).await {
             Ok((page, answered)) => {
-                if answered < wanted {
-                    page_size = answered;
-                }
+                page_size.update(wanted, answered);
                 page
             }
             Err(e) => {
@@ -577,4 +632,47 @@ async fn export_keys(
     let reader = File::open(&file.path)?;
     matrix_sdk_crypto::decrypt_room_key_export(reader, &passphrase)
         .context("cannot read the exported room keys")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn answer(size: &mut PageSize, pages: u32) {
+        for _ in 0..pages {
+            size.update(size.size, size.size);
+        }
+    }
+
+    #[test]
+    fn page_size_recovers_after_an_outage() {
+        let mut size = PageSize::new();
+        size.update(500, 125);
+        answer(&mut size, 4);
+        assert_eq!(size.size, 125);
+        answer(&mut size, 1);
+        assert_eq!(size.size, 250);
+        answer(&mut size, 5);
+        assert_eq!(size.size, 500);
+        answer(&mut size, 100);
+        assert_eq!(size.size, 500);
+
+        // A second outage is not held against the growth back then.
+        size.update(500, 250);
+        answer(&mut size, 5);
+        assert_eq!(size.size, 500);
+    }
+
+    #[test]
+    fn page_size_grows_less_often_on_a_slow_server() {
+        let mut size = PageSize::new();
+        size.update(500, 62);
+        answer(&mut size, 5);
+        assert_eq!(size.size, 124);
+        size.update(124, 62);
+        answer(&mut size, 9);
+        assert_eq!(size.size, 62);
+        answer(&mut size, 1);
+        assert_eq!(size.size, 124);
+    }
 }
