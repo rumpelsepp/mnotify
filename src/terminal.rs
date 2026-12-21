@@ -1,4 +1,5 @@
 use std::io::{self, IsTerminal, Read};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::anyhow;
 use cli_prompts::{
@@ -57,14 +58,31 @@ pub(crate) fn read_message() -> io::Result<String> {
     Ok(buf)
 }
 
+/// Whether `confirm` is waiting for an answer.
+static PROMPT_OPEN: AtomicBool = AtomicBool::new(false);
+
 /// Blocks on terminal input; call it from `spawn_blocking` in async code.
 pub(crate) fn confirm(question: &str) -> anyhow::Result<bool> {
-    Confirmation::new(question)
+    PROMPT_OPEN.store(true, Ordering::SeqCst);
+    let answer = Confirmation::new(question)
         .default_positive(false)
         .style(ConfirmationStyle::default())
-        .display()
-        .map_err(|e| match e {
-            AbortReason::Interrupt => anyhow!("interrupted by user"),
-            AbortReason::Error(e) => anyhow!(e),
-        })
+        .display();
+    PROMPT_OPEN.store(false, Ordering::SeqCst);
+    answer.map_err(|e| match e {
+        AbortReason::Interrupt => anyhow!("interrupted by user"),
+        AbortReason::Error(e) => anyhow!(e),
+    })
+}
+
+/// If `confirm` still waits for an answer nobody needs any more, give the
+/// terminal back. Its thread cannot be stopped and would keep the runtime
+/// from shutting down, so the caller has to exit the process.
+pub(crate) fn abandon_prompt() -> bool {
+    let open = PROMPT_OPEN.load(Ordering::SeqCst);
+    if open {
+        let _ = crossterm::terminal::disable_raw_mode();
+        eprintln!();
+    }
+    open
 }

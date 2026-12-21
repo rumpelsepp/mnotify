@@ -3151,6 +3151,7 @@ dependencies = [
  "clap-verbosity-flag",
  "cli-prompts",
  "comfy-table",
+ "crossterm 0.23.2",
  "futures",
  "image",
  "jiff",

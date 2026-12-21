@@ -496,6 +496,12 @@ async fn main() -> anyhow::Result<()> {
         .encryption()
         .wait_for_e2ee_initialization_tasks()
         .await;
+    if let Err(e) = &result
+        && terminal::abandon_prompt()
+    {
+        eprintln!("Error: {e:?}");
+        std::process::exit(1);
+    }
     result
 }
 
