@@ -239,7 +239,8 @@ running. The other device shows no prompt by itself; open its session list
 and confirm. `mn verify --device <DEVICE_ID>` starts it from this side
 instead. Either way, `mn verify` then waits until the other device has shared
 the cross-signing keys and the key-backup key (at most a minute), says so and
-exits; no Ctrl-C needed.
+exits; no Ctrl-C needed. A device that has them already stays online for ten
+seconds, so that the other one can fetch them.
 
 `mn recovery status` reports the current state.
 

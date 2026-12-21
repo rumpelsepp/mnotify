@@ -94,7 +94,8 @@ impl super::Client {
     pub(crate) async fn wait_for_secrets(&self) -> anyhow::Result<()> {
         let encryption = self.inner.encryption();
         let backups = encryption.backups();
-        let backup_on_server = backups.fetch_exists_on_server().await.unwrap_or(false);
+        // If the server does not say, expect one rather than claim success.
+        let backup_on_server = backups.fetch_exists_on_server().await.unwrap_or(true);
         let has_secrets = async || {
             encryption
                 .cross_signing_status()
