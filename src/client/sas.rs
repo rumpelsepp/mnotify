@@ -1,10 +1,11 @@
 use anyhow::Context;
-use futures::stream::StreamExt;
+use futures::stream::{self, Stream, StreamExt};
 use matrix_sdk::Client as MatrixClient;
 use matrix_sdk::ruma::DeviceId;
 use matrix_sdk::{
     encryption::verification::{
-        SasState, SasVerification, Verification, VerificationRequestState, format_emojis,
+        CancelInfo, SasState, SasVerification, Verification, VerificationRequestState,
+        format_emojis,
     },
     ruma::events::key::verification::{
         request::ToDeviceKeyVerificationRequestEvent, start::ToDeviceKeyVerificationStartEvent,
@@ -24,13 +25,15 @@ async fn sas_verification_handler(sas: SasVerification) -> anyhow::Result<()> {
 
     println!("Starting verification with {other_user_id} {other_device_id}");
 
+    // Subscribe before anything is sent. The stream only has later changes,
+    // so start with the current state: it may be cancelled already.
+    let changes = sas.changes();
     if !sas.we_started() {
         sas.accept()
             .await
             .context("could not accept the verification")?;
     }
-
-    let mut stream = sas.changes();
+    let mut stream = stream::iter([sas.state()]).chain(changes);
     // The SDK reports `KeysExchanged` a second time once the other side's MAC
     // arrives (its `MacReceived` state maps to it), i.e. when the user confirms
     // on the other device first. Ask only once: a second prompt would compete
@@ -92,6 +95,24 @@ async fn sas_verification_handler(sas: SasVerification) -> anyhow::Result<()> {
     anyhow::bail!("verification ended unexpectedly")
 }
 
+/// Follow an accepted request until its SAS starts, which then reports its own
+/// outcome. Returns why if the request is cancelled before that.
+async fn cancelled_before_sas(
+    changes: impl Stream<Item = VerificationRequestState>,
+) -> Option<CancelInfo> {
+    futures::pin_mut!(changes);
+    while let Some(state) = changes.next().await {
+        match state {
+            VerificationRequestState::Cancelled(info) => return Some(info),
+            VerificationRequestState::Transitioned { .. } | VerificationRequestState::Done => {
+                return None;
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 impl super::Client {
     /// Start an interactive SAS verification of one of our own devices. Requires
     /// a sync to be running concurrently so the other side's replies arrive.
@@ -107,12 +128,16 @@ impl super::Client {
         let request = device.request_verification().await?;
         eprintln!("Verification request sent; accept it on the other device.");
 
-        let mut changes = request.changes();
+        let changes = request.changes();
+        let mut changes = stream::iter([request.state()]).chain(changes);
+        // The first two states can be the same.
+        let mut started = false;
         while let Some(state) = changes.next().await {
             match state {
                 // Starting SAS moves the request to `Transitioned`, handled
                 // below, as is a SAS the other device started itself.
-                VerificationRequestState::Ready { .. } => {
+                VerificationRequestState::Ready { .. } if !started => {
+                    started = true;
                     request.start_sas().await?;
                 }
                 VerificationRequestState::Transitioned {
@@ -136,23 +161,41 @@ impl super::Client {
         &self,
     ) -> anyhow::Result<mpsc::UnboundedReceiver<anyhow::Result<()>>> {
         let (outcomes, receiver) = mpsc::unbounded_channel();
+        let request_outcomes = outcomes.clone();
         self.inner.add_event_handler(
-            |ev: ToDeviceKeyVerificationRequestEvent, client: MatrixClient| async move {
-                if client.user_id() != Some(&ev.sender) {
-                    warn!("ignoring a verification request from {}", ev.sender);
-                    return;
-                }
-                let Some(request) = client
-                    .encryption()
-                    .get_verification_request(&ev.sender, &ev.content.transaction_id)
-                    .await
-                else {
-                    warn!("unknown verification request from {}", ev.sender);
-                    return;
-                };
+            move |ev: ToDeviceKeyVerificationRequestEvent, client: MatrixClient| {
+                let outcomes = request_outcomes.clone();
+                async move {
+                    if client.user_id() != Some(&ev.sender) {
+                        warn!("ignoring a verification request from {}", ev.sender);
+                        return;
+                    }
+                    let Some(request) = client
+                        .encryption()
+                        .get_verification_request(&ev.sender, &ev.content.transaction_id)
+                        .await
+                    else {
+                        warn!("unknown verification request from {}", ev.sender);
+                        return;
+                    };
 
-                if let Err(e) = request.accept().await {
-                    warn!("can't accept verification request: {e}");
+                    // As in `sas_verification_handler`: subscribe first, then
+                    // start with the current state.
+                    let changes = request.changes();
+                    if let Err(e) = request.accept().await {
+                        let e = anyhow::Error::from(e).context("can't accept the request");
+                        let _ = outcomes.send(Err(e));
+                        return;
+                    }
+                    let changes = stream::iter([request.state()]).chain(changes);
+                    tokio::spawn(async move {
+                        if let Some(info) = cancelled_before_sas(changes).await {
+                            let _ = outcomes.send(Err(anyhow::anyhow!(
+                                "verification cancelled: {}",
+                                info.reason()
+                            )));
+                        }
+                    });
                 }
             },
         );
