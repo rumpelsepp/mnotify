@@ -463,7 +463,8 @@ async fn main() -> anyhow::Result<()> {
         // At the default level the SDK logs expected 404s (e.g. "Account
         // data not found") as errors; real failures still reach us as `Err`.
         if !args.verbose.is_present() {
-            directives.push_str(",matrix_sdk::http_client=off");
+            // Our own warnings are meant for the user, though.
+            directives.push_str(",matrix_sdk::http_client=off,mn=warn");
         }
         tracing_subscriber::EnvFilter::new(directives)
     });
