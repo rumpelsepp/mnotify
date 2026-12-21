@@ -16,7 +16,7 @@ setup() {
     assert_success
     assert_output "$room"
 
-    run mn_on a1 --json room info --room "$room"
+    run --separate-stderr mn_on a1 --json room info --room "$room"
     assert_equal "$(jq -r '[.members[].user_id] | sort | join(" ")' <<<"$output")" \
         "$(printf '%s\n' "$alice" "$bob" | sort | paste -sd ' ')"
 }

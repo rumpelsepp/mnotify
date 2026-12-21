@@ -13,7 +13,7 @@ setup() {
     assert_output --regexp '^![^[:space:]]+$'
     room=$output
 
-    run mn_on a1 --json room info --room "$room"
+    run --separate-stderr mn_on a1 --json room info --room "$room"
     assert_success
     assert_equal "$(jq -r .is_encrypted <<<"$output")" true
     assert_equal "$(jq -r .is_public <<<"$output")" false
@@ -25,7 +25,7 @@ setup() {
 @test "--unencrypted creates a plain room" {
     room=$(mn_on a1 room create --unencrypted)
 
-    run mn_on a1 --json room info --room "$room"
+    run --separate-stderr mn_on a1 --json room info --room "$room"
     assert_equal "$(jq -r .is_encrypted <<<"$output")" false
 }
 
@@ -45,7 +45,7 @@ setup() {
 @test "--public lets anyone join" {
     room=$(mn_on a1 room create --public)
 
-    run mn_on a1 --json room info --room "$room"
+    run --separate-stderr mn_on a1 --json room info --room "$room"
     assert_equal "$(jq -r .is_public <<<"$output")" true
     # Joining is tested in room-join.bats.
 }
@@ -55,7 +55,7 @@ setup() {
     alias=${alias%%:*}
     room=$(mn_on a1 room create --alias "$alias")
 
-    run mn_on a1 --json room info --room "#$alias:localhost"
+    run --separate-stderr mn_on a1 --json room info --room "#$alias:localhost"
     assert_equal "$(jq -r .room_id <<<"$output")" "$room"
 
     run mn_on a1 room create --alias "$alias"
