@@ -88,7 +88,9 @@ fn room_subscription(timeline_limit: u32) -> http::request::RoomSubscription {
 
 impl super::Client {
     /// Whether a new login should use sliding sync: the server announces
-    /// MSC4186 and it is not switched off with `MN_SLIDING_SYNC=0`.
+    /// MSC4186 and it is not switched off with `MN_SLIDING_SYNC=0`. Only the
+    /// unstable endpoint counts: the SDK's `SlidingSync` always uses that one,
+    /// so a server with nothing but the stable one is synced via `/v3/sync`.
     pub(crate) async fn detect_sliding_sync(&self) -> bool {
         if env::var_os("MN_SLIDING_SYNC").is_some_and(|v| v == "0") {
             return false;
@@ -98,7 +100,7 @@ impl super::Client {
             .available_sliding_sync_versions()
             .await
             .iter()
-            .any(|v| matches!(v, Version::Unstable | Version::Stable));
+            .any(|v| matches!(v, Version::Unstable));
         debug!(native, "sliding sync support");
         native
     }
