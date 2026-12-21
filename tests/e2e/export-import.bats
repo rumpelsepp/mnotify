@@ -141,12 +141,12 @@ new_messages() {
     # Not without a terminal to ask on.
     import_archive "$name"
     assert_failure
-    assert_stderr --partial "pass --yes"
+    assert_regex "$stderr" "pass --yes"
 
     mn_on n1 send --room "$target" "already here" >/dev/null
     import_archive "$name" --yes --limit 2
     assert_success
-    assert_stderr --partial "the room is not empty"
+    assert_regex "$stderr" "the room is not empty"
     assert_equal "$(jq -r '.rooms[0].room_id' <<<"$output")" "$room"
     assert_equal "$(jq -r '.rooms[0].target_room_id' <<<"$output")" "$target"
     assert_regex "$stderr" "from the archive: .* \($room\)"
@@ -156,7 +156,7 @@ new_messages() {
 
     import_archive "no such room" --yes
     assert_failure
-    assert_stderr --partial "no room named"
+    assert_regex "$stderr" "no room named"
 }
 
 @test "a group room takes its avatar along into the new room" {
@@ -266,7 +266,7 @@ new_messages() {
     target=$(mn_on n1 room create --name target)
     import_archive --into "$target" --dry-run
     assert_success
-    assert_stderr --partial "does not have its whole history"
+    assert_regex "$stderr" "does not have its whole history"
     assert_equal "$(jq -r '.rooms[0].archive_complete' <<<"$output")" false
     assert_equal "$(jq -r '.rooms[0].target_room_id' <<<"$output")" "$target"
     assert_equal "$(jq -r '.rooms[0].messages' <<<"$output")" 3
@@ -281,7 +281,7 @@ new_messages() {
 
     import_archive --room '!unknown:localhost'
     assert_failure
-    assert_stderr --partial "not in the archive"
+    assert_regex "$stderr" "not in the archive"
 }
 
 @test "into a new account on another homeserver" {
