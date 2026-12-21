@@ -122,7 +122,10 @@ impl Archive {
         if !force && path.exists() {
             bail!("{} exists; pass --force to replace it", path.display());
         }
-        let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+        // Not named after the PID: that may be the same in the next run, e.g. in
+        // a container, and the file of a killed run would be in the way.
+        let suffix = &random_passphrase()[..8];
+        let tmp = path.with_extension(format!("tmp.{suffix}"));
         let result = (|| -> anyhow::Result<()> {
             let file = fs::OpenOptions::new()
                 .write(true)
@@ -320,7 +323,7 @@ impl Drop for KeyFile {
     }
 }
 
-/// A random passphrase for a `KeyFile`.
+/// A random passphrase for a `KeyFile`, 32 letters and digits.
 fn random_passphrase() -> String {
     use rand::distr::{Alphanumeric, SampleString};
     Alphanumeric.sample_string(&mut rand::rng(), 32)
@@ -365,6 +368,28 @@ mod tests {
             file_name(user, &time),
             "mn-export-a_b_c_example.org_8448-20261215-165030.tar.zst.age"
         );
+    }
+
+    #[test]
+    fn a_failed_write_leaves_the_old_archive_alone() {
+        let dir = std::env::temp_dir().join(format!("mn-archive-{}", random_passphrase()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("a.tar.zst.age");
+        let mut archive = Archive::new("@alice:example.org".try_into().unwrap());
+        archive.write(&path, "secret", false).unwrap();
+        let before = fs::read(&path).unwrap();
+
+        // Fails after a part of the new archive has been written.
+        archive.media.insert("not a URI".to_owned(), vec![0]);
+        assert!(archive.write(&path, "secret", true).is_err());
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+
+        archive.media.clear();
+        archive.write(&path, "secret", true).unwrap();
+        assert!(Archive::read(&path, "secret").is_ok());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
