@@ -8,7 +8,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::Write;
+use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -16,9 +16,8 @@ use anyhow::{Context, bail};
 use jiff::tz::TimeZone;
 use matrix_sdk::config::RequestConfig;
 use matrix_sdk::ruma::api::error::{ErrorKind, RetryAfter};
-use matrix_sdk::ruma::events::Mentions;
-use matrix_sdk::ruma::events::room::avatar::ImageInfo;
-use matrix_sdk::ruma::events::room::message::TextMessageEventContent;
+use matrix_sdk::ruma::events::room::avatar::ImageInfo as AvatarInfo;
+use matrix_sdk::ruma::events::room::{ImageInfo, MediaSource, ThumbnailInfo};
 use matrix_sdk::ruma::exports::http::StatusCode;
 use matrix_sdk::ruma::time::SystemTime;
 use matrix_sdk::ruma::{OwnedEventId, OwnedRoomId, OwnedTransactionId, RoomId};
@@ -577,19 +576,9 @@ async fn import_room(
     report.target_room_id = Some(target.room_id().to_owned());
 
     for message in &messages[start..] {
-        // Safe to repeat: the transaction ID makes the server post it once.
-        let event_id = persist(&mut limiter, PATIENCE, || {
-            post(
-                &target,
-                archive,
-                room,
-                message,
-                &progress.posted,
-                &progress.run,
-            )
-        })
-        .await
-        .with_context(|| format!("cannot post {}", message.source_id))?;
+        let event_id = post(&target, archive, room, message, &progress, &mut limiter)
+            .await
+            .with_context(|| format!("cannot post {}", message.source_id))?;
         progress.record(&message.source_id, &event_id)?;
         report.posted += 1;
         if report.posted.is_multiple_of(PROGRESS_EVERY) {
@@ -616,7 +605,7 @@ async fn set_avatar(target: &Room, archive: &Archive, avatar: &Value) {
     let Some(uri) = avatar["url"].as_str() else {
         return;
     };
-    let mut info: Option<ImageInfo> = serde_json::from_value(avatar["info"].clone()).ok();
+    let mut info: Option<AvatarInfo> = serde_json::from_value(avatar["info"].clone()).ok();
     let result = match archive.media.get(uri) {
         Some(data) => {
             // The thumbnail stays on the old server; better none than that.
@@ -638,20 +627,34 @@ async fn set_avatar(target: &Room, archive: &Archive, avatar: &Value) {
     }
 }
 
-/// Post one message; a file is uploaded again if the archive has it.
+/// Post one message; a file is uploaded again if the archive has it. Uploads
+/// and the post are retried by `persist`, not by the SDK, which waits silently.
 async fn post(
     target: &Room,
     archive: &Archive,
     room: &ArchivedRoom,
     message: &Message,
-    posted: &HashMap<String, String>,
-    run: &str,
+    progress: &Progress,
+    limiter: &mut RateLimitNotice,
 ) -> anyhow::Result<OwnedEventId> {
-    let mut extra = Map::new();
-    if let Some(relation) = message.relates_to.as_ref().and_then(|r| remap(r, posted)) {
-        extra.insert("m.relates_to".into(), relation);
+    let mut content = message.content.clone();
+    let file = MEDIA_TYPES
+        .contains(&content["msgtype"].as_str().unwrap_or_default())
+        .then(|| content_media(&Value::Object(content.clone())))
+        .flatten()
+        .and_then(|(uri, _)| archive.media.get(&uri));
+    if let Some(data) = file {
+        upload_file(target, &mut content, data, limiter).await?;
     }
-    extra.insert(
+
+    if let Some(relation) = message
+        .relates_to
+        .as_ref()
+        .and_then(|r| remap(r, &progress.posted))
+    {
+        content.insert("m.relates_to".into(), relation);
+    }
+    content.insert(
         ORIGIN_KEY.into(),
         json!({
             "room_id": message.room_id.as_deref().unwrap_or(room.room_id.as_str()),
@@ -660,52 +663,136 @@ async fn post(
             "origin_server_ts": message.origin_server_ts,
         }),
     );
+    // Nobody is notified: the names in front would match the legacy push
+    // rules that look for display names in the body.
+    content.insert("m.mentions".into(), json!({}));
+
     // The same transaction ID for the same message within an import: if a
     // post is repeated soon after its answer got lost, the server does not
     // post it twice (Synapse remembers them for a while, per login). A
     // restarted import has a new `run` and really posts again.
-    let txn_id = OwnedTransactionId::from(format!("mn-import-{run}-{}", message.source_id));
-
-    let content = &message.content;
-    let text = |key: &str| content.get(key).and_then(Value::as_str);
-    let file = MEDIA_TYPES
-        .contains(&text("msgtype").unwrap_or_default())
-        .then(|| content_media(&Value::Object(content.clone())))
-        .flatten()
-        .and_then(|(uri, _)| archive.media.get(&uri));
-    if let Some(data) = file {
-        let filename = text("filename").unwrap_or("file");
-        let content_type = content
-            .get("info")
-            .and_then(|i| i["mimetype"].as_str())
-            .and_then(|m| m.parse().ok())
-            .unwrap_or_else(|| mime_guess::from_path(filename).first_or_octet_stream());
-        let mut config = attachment_config(&content_type, data);
-        config.txn_id = Some(txn_id);
-        config.caption = Some(TextMessageEventContent::html(
-            text("body").unwrap_or_default(),
-            text("formatted_body").unwrap_or_default(),
-        ));
-        config.mentions = Some(Mentions::new());
-        config.extra_content = Some(extra);
-        let response = target
-            .send_attachment(filename, &content_type, data.clone(), config)
-            .await?;
-        return Ok(response.event_id);
-    }
-
-    let mut content = content.clone();
-    content.extend(extra);
-    // Nobody is notified: the names in front would match the legacy push
-    // rules that look for display names in the body.
-    content.insert("m.mentions".into(), json!({}));
-    // `persist` retries, so that it can say when the server rate-limits.
-    let response = target
-        .send_raw("m.room.message", Value::Object(content))
-        .with_transaction_id(&txn_id)
-        .with_request_config(RequestConfig::new().disable_retry())
-        .await?;
+    let txn_id =
+        OwnedTransactionId::from(format!("mn-import-{}-{}", progress.run, message.source_id));
+    let response = persist(limiter, PATIENCE, || {
+        target
+            .send_raw("m.room.message", Value::Object(content.clone()))
+            .with_transaction_id(&txn_id)
+            .with_request_config(RequestConfig::new().disable_retry())
+            .into_future()
+    })
+    .await?;
     Ok(response.response.event_id)
+}
+
+/// Upload the file of a message, for an image with a new thumbnail, and make
+/// `content` refer to it.
+async fn upload_file(
+    target: &Room,
+    content: &mut Map<String, Value>,
+    data: &[u8],
+    limiter: &mut RateLimitNotice,
+) -> anyhow::Result<()> {
+    let content_type = content
+        .get("info")
+        .and_then(|i| i["mimetype"].as_str())
+        .and_then(|m| m.parse().ok())
+        .unwrap_or_else(|| {
+            let filename = content.get("filename").and_then(Value::as_str);
+            mime_guess::from_path(filename.unwrap_or("file")).first_or_octet_stream()
+        });
+    let config = attachment_config(&content_type, data);
+    let source = upload(target, &content_type, data, limiter).await?;
+    let thumbnail = match config.thumbnail {
+        Some(thumbnail) => {
+            let (data, content_type, info) = thumbnail.into_parts();
+            Some((upload(target, &content_type, &data, limiter).await?, info))
+        }
+        None => None,
+    };
+    let image = config.info.map(ImageInfo::from).unwrap_or_default();
+    refer_to(
+        content,
+        &source,
+        &content_type,
+        data.len(),
+        image,
+        thumbnail,
+    )
+}
+
+/// Upload `data`, encrypted if the room is.
+async fn upload(
+    target: &Room,
+    content_type: &mime::Mime,
+    data: &[u8],
+    limiter: &mut RateLimitNotice,
+) -> anyhow::Result<MediaSource> {
+    let client = target.client();
+    let config = RequestConfig::new().disable_retry();
+    if target.latest_encryption_state().await?.is_encrypted() {
+        let file = persist(limiter, PATIENCE, || async {
+            client
+                .upload_encrypted_file(&mut Cursor::new(data))
+                .with_request_config(config)
+                .await
+        })
+        .await?;
+        return Ok(MediaSource::Encrypted(Box::new(file)));
+    }
+    // As the SDK does without a config: 1 Mbit/s, at least five minutes.
+    let config = config.timeout(Duration::from_secs((data.len() as u64 / 125_000).max(300)));
+    let response = persist(limiter, PATIENCE, || {
+        client
+            .media()
+            .upload(content_type, data.to_vec(), Some(config))
+            .into_future()
+    })
+    .await?;
+    Ok(MediaSource::Plain(response.content_uri))
+}
+
+/// Replace the file `content` refers to. Its metadata (e.g. a duration) is
+/// kept, except for what is known from the file itself and the thumbnail,
+/// which is still on the old server. Fields beyond the common ones go: they
+/// may refer to the old file, too (`org.matrix.msc1767.file`), or make it a
+/// voice message, which clients may show without the caption.
+fn refer_to(
+    content: &mut Map<String, Value>,
+    source: &MediaSource,
+    content_type: &mime::Mime,
+    size: usize,
+    mut image: ImageInfo,
+    thumbnail: Option<(MediaSource, Box<ThumbnailInfo>)>,
+) -> anyhow::Result<()> {
+    content.retain(|key, _| {
+        matches!(
+            key.as_str(),
+            "msgtype" | "body" | "format" | "formatted_body" | "filename" | "info"
+        )
+    });
+    match source {
+        MediaSource::Plain(uri) => content.insert("url".into(), json!(uri)),
+        MediaSource::Encrypted(file) => content.insert("file".into(), serde_json::to_value(file)?),
+    };
+
+    let mut info = match content.remove("info") {
+        Some(Value::Object(info)) => info,
+        _ => Map::new(),
+    };
+    for key in ["thumbnail_url", "thumbnail_file", "thumbnail_info"] {
+        info.remove(key);
+    }
+    if let Some((source, thumbnail_info)) = thumbnail {
+        image.thumbnail_source = Some(source);
+        image.thumbnail_info = Some(thumbnail_info);
+    }
+    if let Value::Object(image) = serde_json::to_value(image)? {
+        info.extend(image);
+    }
+    info.insert("mimetype".into(), content_type.as_ref().into());
+    info.insert("size".into(), size.into());
+    content.insert("info".into(), info.into());
+    Ok(())
 }
 
 /// Why a request failed, as far as retrying it is concerned.
@@ -765,8 +852,8 @@ impl RateLimitNotice {
         info!("rate-limited, waiting {wait:?}");
         if wait >= Self::LONG || self.last.is_none_or(|last| last.elapsed() >= Self::EVERY) {
             terminal::progress(format_args!(
-                "    rate-limited by the server, waiting {}s (it limits how fast messages \
-                 can be posted)",
+                "    rate-limited by the server, waiting {}s (it limits how fast an \
+                 account may send)",
                 wait.as_secs_f64().ceil()
             ));
             self.last = Some(Instant::now());
@@ -1176,7 +1263,10 @@ mod tests {
     use matrix_sdk::ruma::owned_room_id;
     use serde_json::{Value, json};
 
-    use super::{ArchivedRoom, Failure, classify, matching, plan, remap};
+    use super::{
+        ArchivedRoom, Failure, ImageInfo, MediaSource, ThumbnailInfo, classify, matching, plan,
+        refer_to, remap,
+    };
 
     fn room(events: Vec<Value>) -> ArchivedRoom {
         ArchivedRoom {
@@ -1431,6 +1521,79 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn an_uploaded_file_replaces_the_old_one() {
+        let mut content = json!({
+            "msgtype": "m.video", "body": "cap", "filename": "v.mp4", "url": "mxc://old/v",
+            "org.matrix.msc1767.file": {"url": "mxc://old/v"},
+            "info": {
+                "duration": 1200, "w": 40, "size": 1,
+                "thumbnail_url": "mxc://old/t", "thumbnail_info": {"w": 4},
+            },
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let source = MediaSource::Plain("mxc://new/v".into());
+        refer_to(
+            &mut content,
+            &source,
+            &"video/mp4".parse().unwrap(),
+            9,
+            ImageInfo::new(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            Value::Object(content.clone()),
+            json!({
+                "msgtype": "m.video", "body": "cap", "filename": "v.mp4", "url": "mxc://new/v",
+                "info": {"duration": 1200, "w": 40, "size": 9, "mimetype": "video/mp4"},
+            })
+        );
+
+        let mut image = ImageInfo::new();
+        image.width = Some(1600u32.into());
+        refer_to(
+            &mut content,
+            &source,
+            &mime::IMAGE_PNG,
+            9,
+            image,
+            Some((
+                MediaSource::Plain("mxc://new/t".into()),
+                Box::new(ThumbnailInfo::new()),
+            )),
+        )
+        .unwrap();
+        assert_eq!(content["info"]["w"], 1600);
+        assert_eq!(content["info"]["thumbnail_url"], "mxc://new/t");
+
+        let encrypted = |url: &str| -> MediaSource {
+            serde_json::from_value(json!({"file": {
+                "url": url, "v": "v2", "iv": "w+sE15fzSc0AAAAAAAAAAA",
+                "key": {"kty": "oct", "key_ops": ["encrypt", "decrypt"], "alg": "A256CTR",
+                    "k": "aWF6-32KGYaC3A_FEUCk1Bt0JA37zP0wrStgmdCaW-0", "ext": true},
+                "hashes": {"sha256": "fdSLu/YkRx3Wyh3KQabP3rd6+SFiKg5lsJZQHtkSAYA"},
+            }}))
+            .unwrap()
+        };
+        let thumbnail = (encrypted("mxc://new/et"), Box::new(ThumbnailInfo::new()));
+        refer_to(
+            &mut content,
+            &encrypted("mxc://new/e"),
+            &mime::IMAGE_PNG,
+            9,
+            ImageInfo::new(),
+            Some(thumbnail),
+        )
+        .unwrap();
+        assert_eq!(content["file"]["url"], "mxc://new/e");
+        assert_eq!(content["info"]["thumbnail_file"]["url"], "mxc://new/et");
+        assert!(content.get("url").is_none());
+        assert!(content["info"].get("thumbnail_url").is_none());
     }
 
     /// An error as `send_raw` returns it for a response with this status and body.
