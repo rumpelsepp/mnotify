@@ -19,6 +19,7 @@ use matrix_sdk::ruma::api::error::{ErrorKind, RetryAfter};
 use matrix_sdk::ruma::events::Mentions;
 use matrix_sdk::ruma::events::room::avatar::ImageInfo;
 use matrix_sdk::ruma::events::room::message::TextMessageEventContent;
+use matrix_sdk::ruma::exports::http::StatusCode;
 use matrix_sdk::ruma::time::SystemTime;
 use matrix_sdk::ruma::{OwnedEventId, OwnedRoomId, OwnedTransactionId, RoomId};
 use matrix_sdk::{HttpError, Room, RoomState};
@@ -475,9 +476,13 @@ const PROGRESS_EVERY: usize = 100;
 /// How long to wait when the homeserver rate-limits without saying how long.
 const RATE_LIMIT_WAIT: Duration = Duration::from_secs(30);
 
-/// Retries of a post that failed for another transient reason (network,
-/// server error), waiting 2, 4, 8, ... seconds.
-const TRANSIENT_RETRIES: u32 = 5;
+/// How long to retry a request that keeps failing for another transient reason
+/// (network, server error), as long as the SDK would: a homeserver may be down
+/// for an upgrade.
+const PATIENCE: Duration = Duration::from_secs(15 * 60);
+
+/// Longest wait between two of these retries.
+const MAX_BACKOFF: Duration = Duration::from_secs(60);
 
 async fn import_room(
     client: &Client,
@@ -545,7 +550,7 @@ async fn import_room(
         // Only a rate limit is retried: after other errors the room may
         // have been created after all.
         None => {
-            let target = persist(&mut limiter, 0, || {
+            let target = persist(&mut limiter, Duration::ZERO, || {
                 client.create_room(NewRoom {
                     name: Some(
                         room.name
@@ -573,7 +578,7 @@ async fn import_room(
 
     for message in &messages[start..] {
         // Safe to repeat: the transaction ID makes the server post it once.
-        let event_id = persist(&mut limiter, TRANSIENT_RETRIES, || {
+        let event_id = persist(&mut limiter, PATIENCE, || {
             post(
                 &target,
                 archive,
@@ -731,14 +736,14 @@ fn classify(error: &anyhow::Error) -> Failure {
             RetryAfter::DateTime(time) => time.duration_since(SystemTime::now()).ok(),
         }));
     }
-    match http {
-        HttpError::Reqwest(_) => Failure::Transient,
-        _ if http
-            .as_client_api_error()
-            .is_some_and(|e| e.status_code.is_server_error()) =>
-        {
-            Failure::Transient
-        }
+    if matches!(http, HttpError::Reqwest(_)) {
+        return Failure::Transient;
+    }
+    match http.as_client_api_error().map(|e| e.status_code) {
+        // From a reverse proxy, which does not send a Matrix error.
+        Some(StatusCode::TOO_MANY_REQUESTS) => Failure::RateLimited(None),
+        Some(StatusCode::REQUEST_TIMEOUT) => Failure::Transient,
+        Some(status) if status.is_server_error() => Failure::Transient,
         _ => Failure::Permanent,
     }
 }
@@ -771,10 +776,11 @@ impl RateLimitNotice {
 
 /// Run `request` until it succeeds: when rate-limited, as often as it takes,
 /// after waiting as long as the server asks; after other transient failures
-/// up to `retries` times. Only for requests that are safe to repeat.
+/// for as long as `patience`, waiting 2, 4, 8, ... seconds. Only for requests
+/// that are safe to repeat.
 async fn persist<T, E, F, Fut>(
     limiter: &mut RateLimitNotice,
-    retries: u32,
+    patience: Duration,
     mut request: F,
 ) -> anyhow::Result<T>
 where
@@ -783,6 +789,7 @@ where
     E: Into<anyhow::Error>,
 {
     let mut failures = 0;
+    let mut failing_since = None;
     loop {
         let error = match request().await {
             Ok(value) => return Ok(value),
@@ -794,9 +801,11 @@ where
                 limiter.waiting(wait);
                 wait
             }
-            Failure::Transient if failures < retries => {
+            Failure::Transient
+                if failing_since.get_or_insert_with(Instant::now).elapsed() < patience =>
+            {
                 failures += 1;
-                let wait = Duration::from_secs(2u64.pow(failures));
+                let wait = Duration::from_secs(2u64.saturating_pow(failures)).min(MAX_BACKOFF);
                 warn!("{error:#}; retrying in {}s", wait.as_secs());
                 wait
             }
@@ -1456,14 +1465,19 @@ mod tests {
             r#"{"errcode": "M_LIMIT_EXCEEDED", "error": "slow down"}"#,
         );
         assert!(matches!(classify(&error), Failure::RateLimited(None)));
+        // A reverse proxy in front of the homeserver.
+        let error = response_error(429, "<html>Too Many Requests</html>");
+        assert!(matches!(classify(&error), Failure::RateLimited(None)));
     }
 
     #[test]
     fn server_errors_are_transient_and_client_errors_permanent() {
-        assert!(matches!(
-            classify(&response_error(502, "")),
-            Failure::Transient
-        ));
+        for status in [408, 502] {
+            assert!(matches!(
+                classify(&response_error(status, "")),
+                Failure::Transient
+            ));
+        }
         let forbidden = response_error(403, r#"{"errcode": "M_FORBIDDEN", "error": "no"}"#);
         assert!(matches!(classify(&forbidden), Failure::Permanent));
         assert!(matches!(
