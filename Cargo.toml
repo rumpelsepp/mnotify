@@ -62,5 +62,5 @@ path = "src/main.rs"
 
 [profile.release]
 strip = true
-lto = "fat"
+lto = "thin"
 codegen-units = 1
