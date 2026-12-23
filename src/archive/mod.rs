@@ -92,6 +92,7 @@ pub(crate) struct ArchivedRoom {
     pub(crate) display_name: String,
     pub(crate) topic: Option<String>,
     pub(crate) is_direct: bool,
+    /// Also if only a room it was upgraded from was.
     pub(crate) is_encrypted: bool,
     /// The display names of the members, also of those who left.
     pub(crate) members: BTreeMap<String, Option<String>>,
@@ -112,6 +113,18 @@ pub(crate) struct ArchivedRoom {
     pub(crate) errors: Vec<String>,
     /// The timeline, oldest first, decrypted where the keys were there.
     pub(crate) events: Vec<Value>,
+}
+
+impl ArchivedRoom {
+    /// Whether messages in `events` were encrypted. Archives from before
+    /// `is_encrypted` covered the predecessors only tell by their events.
+    pub(crate) fn was_encrypted(&self) -> bool {
+        self.is_encrypted
+            || self.events.iter().any(|e| {
+                e["type"] == "m.room.encrypted"
+                    || (e["type"] == "m.room.encryption" && e["state_key"] == "")
+            })
+    }
 }
 
 impl Archive {

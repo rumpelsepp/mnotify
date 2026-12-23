@@ -82,7 +82,7 @@ All JSON is UTF-8. Fields marked *optional* are left out if they are empty.
 | `display_name` | string | The name as the account saw it; for a direct chat, the other person |
 | `topic` | string or null | |
 | `is_direct` | bool | Whether the account has it as a direct chat |
-| `is_encrypted` | bool | Also true if the server did not say; the import only posts such a room into an encrypted one |
+| `is_encrypted` | bool | Also true if only a predecessor was encrypted, or if the server did not say; the import only posts such a room into an encrypted one |
 | `members` | object | User ID → display name or null, of everyone with a membership, also those who left. The current name, not the one at the time of a message. |
 | `avatar` | object | *Optional.* Content of the `m.room.avatar` event (`url`, `info`); not for direct chats |
 | `predecessors` | array of strings | *Optional.* The rooms it was upgraded from whose history is in `events`, newest first |

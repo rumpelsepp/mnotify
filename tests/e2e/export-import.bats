@@ -419,6 +419,30 @@ new_messages() {
     assert_equal "$(jq --arg r "$holder" '[.rooms[] | select(.room_id == $r and .complete)] | length' <<<"$output")" 1
 }
 
+@test "an encrypted room replaced by an unencrypted one stays encrypted" {
+    token=$(token_of a1)
+    old=$room
+    room=$(client_api "$token" /createRoom --request POST --data "$(jq -nc --arg r "$old" \
+        '{name: "plain", creation_content: {predecessor: {room_id: $r, event_id: "$x"}}}')" | jq -r .room_id)
+    client_api "$token" "/rooms/$(jq -rn --arg r "$old" '$r|@uri')/state/m.room.tombstone" \
+        --request PUT --data "$(jq -nc --arg r "$room" '{body: "", replacement_room: $r}')" >/dev/null
+    run --separate-stderr export_archive --no-media
+    assert_success
+    assert_equal "$(jq -r '.rooms[0].predecessors[0]' <<<"$output")" "$old"
+
+    # Also when mn finds the room by its name.
+    mn_on n1 room create --unencrypted --name plain >/dev/null
+    import_archive plain --yes
+    assert_failure
+    assert_regex "$stderr" "not encrypted"
+    import_archive
+    assert_success
+    new_room=$(jq -r '.rooms[0].target_room_id' <<<"$output")
+    state=$(client_api "$(token_of n1)" \
+        "/rooms/$(jq -rn --arg r "$new_room" '$r|@uri')/state/m.room.encryption")
+    assert_equal "$(jq -r .algorithm <<<"$state")" m.megolm.v1.aes-sha2
+}
+
 # direct_with DEVICE USER: the rooms DEVICE's account has as direct chats with USER.
 direct_with() {
     local token user_id

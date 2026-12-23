@@ -259,7 +259,7 @@ pub(crate) async fn pick(
         ensure_direct(target, user).await?;
     }
     if let Some(target) = &target
-        && room.is_encrypted
+        && room.was_encrypted()
         && !target.latest_encryption_state().await?.is_encrypted()
     {
         bail!(
@@ -638,7 +638,7 @@ async fn import_room(
     };
     report.target_room_id = target.as_ref().map(|r| r.room_id().to_owned());
     if let Some(target) = &target
-        && room.is_encrypted
+        && room.was_encrypted()
         && !target.latest_encryption_state().await?.is_encrypted()
     {
         bail!(
@@ -675,7 +675,7 @@ async fn import_room(
                     invite: opts.direct.iter().cloned().collect(),
                     direct: opts.direct.is_some(),
                     public: false,
-                    encrypted: room.is_encrypted,
+                    encrypted: room.was_encrypted(),
                 })
             })
             .await?;
@@ -1437,6 +1437,17 @@ mod tests {
             json!({"type": "m.reaction", "content": {}}),
         ];
         assert_eq!(super::samples(&events), [&events[0], &events[1]]);
+    }
+
+    #[test]
+    fn an_encrypted_predecessor_counts() {
+        let mut room = room(vec![text("$1", "@bob:example.org", "hi")]);
+        room.is_encrypted = false;
+        assert!(!room.was_encrypted());
+        let mut encryption = event("$2", "@bob:example.org", "m.room.encryption", json!({}));
+        encryption["state_key"] = json!("");
+        room.events.push(encryption);
+        assert!(room.was_encrypted());
     }
 
     #[test]

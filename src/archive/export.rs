@@ -414,7 +414,7 @@ async fn export_into(
         history_in.insert(room.room_id().to_owned(), room.room_id().to_owned());
         let mut newly_left_out = Vec::new();
         let mut errors = Vec::new();
-        let encrypted = match room.latest_encryption_state().await {
+        let mut encrypted = match room.latest_encryption_state().await {
             Ok(state) => state.is_encrypted(),
             Err(e) => {
                 warn!("{}: cannot tell if it is encrypted: {e}", room.room_id());
@@ -493,11 +493,13 @@ async fn export_into(
                 break;
             };
             let mut keys_error = None;
+            let old_encrypted = old
+                .latest_encryption_state()
+                .await
+                .map_or(true, |s| s.is_encrypted());
+            encrypted |= old_encrypted;
             if backup
-                && old
-                    .latest_encryption_state()
-                    .await
-                    .map_or(true, |s| s.is_encrypted())
+                && old_encrypted
                 && let Err(e) = download_room_keys(client, &id).await
             {
                 warn!("{}: {e:#}", room.room_id());
