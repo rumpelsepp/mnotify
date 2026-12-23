@@ -59,3 +59,8 @@ tempfile = "3.27.0"
 [[bin]]
 name = "mn"
 path = "src/main.rs"
+
+[profile.release]
+strip = true
+lto = "fat"
+codegen-units = 1
