@@ -184,6 +184,11 @@ enum Command {
         #[arg(long, value_name = "ROOM", value_parser = rooms::parse_room)]
         into: Option<OwnedRoomOrAliasId>,
 
+        /// Make the new room a direct chat with this user, who is invited;
+        /// needs exactly one archived room
+        #[arg(long, value_name = "USER_ID", conflicts_with = "into")]
+        direct: Option<OwnedUserId>,
+
         /// Only the latest N messages per room, e.g. to try it out
         #[arg(long, value_name = "N")]
         limit: Option<usize>,
@@ -207,7 +212,7 @@ enum Command {
 
         /// Only check that the archive is intact; needs no login
         #[arg(long, conflicts_with_all = [
-            "name", "room", "into", "limit", "no_keys", "restart", "dry_run",
+            "name", "room", "into", "direct", "limit", "no_keys", "restart", "dry_run",
         ])]
         check: bool,
     },
@@ -667,6 +672,7 @@ async fn run(
                     topic,
                     alias,
                     invite,
+                    direct: false,
                     public,
                     encrypted: !unencrypted,
                 })
@@ -762,6 +768,7 @@ async fn run(
             name,
             room,
             into,
+            direct,
             limit,
             no_keys,
             restart,
@@ -773,6 +780,9 @@ async fn run(
             if ask && !std::io::stdin().is_terminal() {
                 bail!("cannot ask whether to import without a terminal; pass --yes");
             }
+            if direct.is_some() && direct.as_deref() == client.user_id() {
+                bail!("--direct takes the other person, not yourself");
+            }
             let passphrase = terminal::read_passphrase(false)?;
             let archive = archive::Archive::read(&file, &passphrase)?;
             let mut into = match into {
@@ -780,25 +790,36 @@ async fn run(
                 None => None,
             };
             let mut room = room;
+            let picked = name.is_some();
             if let Some(name) = name {
-                let pick = archive::import::pick(client, &archive, &name, into, restart).await?;
+                let pick = archive::import::pick(
+                    client,
+                    &archive,
+                    &name,
+                    into,
+                    direct.as_deref(),
+                    restart,
+                )
+                .await?;
                 eprint!("{}", pick.summary);
                 if ask && !tokio::task::spawn_blocking(|| terminal::confirm("import?")).await?? {
                     bail!("not imported");
                 }
                 room = vec![pick.room_id];
                 into = pick.target;
-            } else {
-                archive::import::warn_incomplete(&archive, &room)?;
             }
             let opts = archive::import::Options {
                 rooms: room,
                 into,
+                direct,
                 limit,
                 keys: !no_keys,
                 restart,
                 dry_run,
             };
+            if !picked {
+                archive::import::warn_before(client, &archive, &opts).await?;
+            }
             let report = archive::import::import(client, archive, &opts).await?;
             output::print(json, &report)?;
             let failed = report.failed();

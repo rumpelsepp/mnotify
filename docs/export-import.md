@@ -129,7 +129,7 @@ command [goes on](#interrupted-exports).
 
 `mn import` creates a room per archived room, with the same name, topic,
 encryption and (for group rooms) avatar, and with only you in it; invite others
-afterwards.
+afterwards. For a direct chat, see [below](#direct-chats).
 
 On a terminal, `mn import` prints its progress to stderr: each room, and every
 100 posted messages.
@@ -147,12 +147,13 @@ On a terminal, `mn import` prints its progress to stderr: each room, and every
 
 If a room is not complete in the archive (see above; also after
 `mn export --limit`), the import warns before it posts anything. An encrypted
-room is only imported into an encrypted one.
+room is only imported into an encrypted one, also with `--into` or by name.
 
 | Option | Effect |
 |---|---|
 | `--room <ROOM_ID>` | Only this room of the archive (repeatable) |
 | `--into <ROOM>` | Post into this existing room; needs exactly one archived room |
+| `--direct <USER_ID>` | Make the new room a [direct chat](#direct-chats) with this user; needs exactly one archived room |
 | `--limit <N>` | Only the latest N messages per room |
 | `--no-keys` | Do not import the room keys |
 | `--dry-run` | Change nothing, only show what would be imported |
@@ -171,6 +172,21 @@ The messages go into the room given with `--into`, else the one of an earlier
 run, else your room of the same name, else a new one. `mn` shows both rooms
 with their latest messages, warns if the target has messages already, and asks
 before it imports.
+
+### Direct chats
+
+The other person may have another user ID by now, so `mn` does not guess it. An
+archived direct chat becomes a normal room, with a warning, unless you say
+whom it is with:
+
+```
+$ mn import <file> "Bob" --direct @bob:example.org
+```
+
+This creates a new direct chat and **invites that person right away**, so they
+can read the imported messages. As in any direct chat, they get the same rights
+in the room as you. To use a direct chat you already have, pass it
+with `--into`; `mn` warns if that room is no direct chat.
 
 ### Resuming
 

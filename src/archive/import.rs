@@ -16,11 +16,15 @@ use anyhow::{Context, bail};
 use jiff::tz::TimeZone;
 use matrix_sdk::config::RequestConfig;
 use matrix_sdk::ruma::api::error::{ErrorKind, RetryAfter};
+use matrix_sdk::ruma::events::direct::DirectEventContent;
 use matrix_sdk::ruma::events::room::avatar::ImageInfo as AvatarInfo;
+use matrix_sdk::ruma::events::room::member::MembershipState;
 use matrix_sdk::ruma::events::room::{ImageInfo, MediaSource, ThumbnailInfo};
 use matrix_sdk::ruma::exports::http::StatusCode;
 use matrix_sdk::ruma::time::SystemTime;
-use matrix_sdk::ruma::{OwnedEventId, OwnedRoomId, OwnedTransactionId, RoomId};
+use matrix_sdk::ruma::{
+    OwnedEventId, OwnedRoomId, OwnedTransactionId, OwnedUserId, RoomId, UserId,
+};
 use matrix_sdk::{HttpError, Room, RoomState};
 use matrix_sdk_crypto::olm::ExportedRoomKey;
 use serde::{Deserialize, Serialize};
@@ -48,6 +52,8 @@ pub(crate) struct Options {
     pub(crate) rooms: Vec<OwnedRoomId>,
     /// Post into this room instead of a new one.
     pub(crate) into: Option<Room>,
+    /// Make the new room a direct chat with this user.
+    pub(crate) direct: Option<OwnedUserId>,
     /// Only the latest messages per room.
     pub(crate) limit: Option<usize>,
     pub(crate) keys: bool,
@@ -141,13 +147,14 @@ const SAMPLES: usize = 2;
 
 /// Find the archived room named `name` (or with that room ID) and, unless
 /// `into` is given, the room of this account to import it into: the one of
-/// an earlier import (unless `restart`), else the joined room of that name,
-/// else a new one.
+/// an earlier import (unless `restart`), else the joined room of that name
+/// (unless a `direct` chat is to be created), else a new one.
 pub(crate) async fn pick(
     client: &Client,
     archive: &Archive,
     name: &str,
     into: Option<Room>,
+    direct: Option<&UserId>,
     restart: bool,
 ) -> anyhow::Result<Pick> {
     anyhow::ensure!(!name.trim().is_empty(), "the room name is empty");
@@ -216,6 +223,7 @@ pub(crate) async fn pick(
                     })?,
             )
         }
+        (None, None) if direct.is_some() => None,
         (None, None) => {
             let mut joined = Vec::new();
             for r in client.joined_rooms() {
@@ -246,7 +254,10 @@ pub(crate) async fn pick(
             }
         }
     };
-    // Checked by the import, too, but better before asking.
+    // Both checked by the import, too, but better before asking.
+    if let (Some(target), Some(user)) = (&target, direct) {
+        ensure_direct(target, user).await?;
+    }
     if let Some(target) = &target
         && room.is_encrypted
         && !target.latest_encryption_state().await?.is_encrypted()
@@ -266,11 +277,21 @@ pub(crate) async fn pick(
     if let Some(why) = incomplete(room) {
         summary.push_str(&format!("warning: {why}\n"));
     }
+    if note.is_empty()
+        && let Some(why) = loses_direct(room, target.as_ref(), direct).await?
+    {
+        summary.push_str(&format!("warning: {why}\n"));
+    }
     for event in samples(&room.events) {
         let raw = serde_json::value::to_raw_value(event)?;
         summary.push_str(&format!("    {}\n", output::event_line(&raw, false)));
     }
     match &target {
+        None if let Some(user) = direct => {
+            summary.push_str(&format!(
+                "into a new direct chat with {user}, who is invited\n"
+            ));
+        }
         None => summary.push_str(&format!("into a new room: {}\n", room.display_name)),
         Some(target) => {
             summary.push_str(&format!(
@@ -383,11 +404,91 @@ fn incomplete(room: &ArchivedRoom) -> Option<String> {
     }
 }
 
-/// Warn about the rooms to import that are not complete in `archive`; for a
-/// room picked by name, `Pick::summary` does.
-pub(crate) fn warn_incomplete(archive: &Archive, ids: &[OwnedRoomId]) -> anyhow::Result<()> {
-    for room in select(archive, ids)? {
-        if let Some(why) = incomplete(room) {
+/// Why the archived direct chat `room` would be none after the import into
+/// `target` (None: a new room), if so.
+async fn loses_direct(
+    room: &ArchivedRoom,
+    target: Option<&Room>,
+    direct: Option<&UserId>,
+) -> anyhow::Result<Option<String>> {
+    if !room.is_direct || direct.is_some() {
+        return Ok(None);
+    }
+    Ok(match target {
+        None => Some(
+            "this is a direct chat, but the new room will be a normal one with only you in it; \
+             pass --direct <USER_ID> to make it one, or --into <ROOM> for one you have"
+                .to_owned(),
+        ),
+        Some(target) if !target.is_direct().await? => Some(format!(
+            "this is a direct chat, but {} is not",
+            target.room_id()
+        )),
+        Some(_) => None,
+    })
+}
+
+/// `--direct` only makes a new room a direct chat; the one of an earlier
+/// import has to be with `user` already, if only `mark_direct` failed.
+async fn ensure_direct(target: &Room, user: &UserId) -> anyhow::Result<()> {
+    let targets = target.direct_targets();
+    if targets.iter().any(|t| *t == user) {
+        return Ok(());
+    }
+    if targets.is_empty()
+        && target.active_members_count() <= 2
+        && let Some(member) = target.get_member(user).await?
+        && matches!(
+            member.membership(),
+            MembershipState::Join | MembershipState::Invite
+        )
+    {
+        return Ok(());
+    }
+    bail!(
+        "already imported into {}, which is no direct chat with {user}; go on there without \
+         --direct, or pass --restart to start over in a new one",
+        target.room_id()
+    );
+}
+
+/// Add `target` to the account's direct chats with `user` unless it is one:
+/// when creating a room, the SDK only logs if that fails.
+async fn mark_direct(client: &Client, target: &Room, user: &OwnedUserId) -> anyhow::Result<()> {
+    let direct = client
+        .account()
+        .fetch_account_data_static::<DirectEventContent>()
+        .await?
+        .map(|raw| raw.deserialize())
+        .transpose()?
+        .unwrap_or_default();
+    let marked = direct
+        .iter()
+        .any(|(u, rooms)| *u == *user && rooms.iter().any(|r| r == target.room_id()));
+    if !marked {
+        client
+            .account()
+            .mark_as_dm(target.room_id(), std::slice::from_ref(user))
+            .await?;
+    }
+    Ok(())
+}
+
+/// Warn about the rooms to import that are not complete in `archive`, and
+/// about direct chats that would become normal rooms; for a room picked by
+/// name, `Pick::summary` does.
+pub(crate) async fn warn_before(
+    client: &Client,
+    archive: &Archive,
+    opts: &Options,
+) -> anyhow::Result<()> {
+    for room in select(archive, &opts.rooms)? {
+        let mut warnings = Vec::from_iter(incomplete(room));
+        // Where an earlier run started, it is too late.
+        if opts.restart || Progress::load(client, room)?.target.is_none() {
+            warnings.extend(loses_direct(room, opts.into.as_ref(), opts.direct.as_deref()).await?);
+        }
+        for why in warnings {
             eprintln!("warning: {} ({}): {why}", room.display_name, room.room_id);
         }
     }
@@ -404,6 +505,13 @@ pub(crate) async fn import(
     if opts.into.is_some() && rooms.len() != 1 {
         bail!(
             "--into takes the messages of one room, the archive has {}; pick it with --room",
+            rooms.len()
+        );
+    }
+
+    if opts.direct.is_some() && rooms.len() != 1 {
+        bail!(
+            "--direct takes the messages of one room, the archive has {}; pick it with --room",
             rooms.len()
         );
     }
@@ -539,6 +647,9 @@ async fn import_room(
             target.room_id()
         );
     }
+    if let (Some(target), Some(user)) = (&target, &opts.direct) {
+        ensure_direct(target, user).await?;
+    }
     if opts.dry_run {
         return Ok(());
     }
@@ -551,14 +662,18 @@ async fn import_room(
         None => {
             let target = persist(&mut limiter, Duration::ZERO, || {
                 client.create_room(NewRoom {
-                    name: Some(
-                        room.name
-                            .clone()
-                            .unwrap_or_else(|| room.display_name.clone()),
-                    ),
+                    // Without a name, a direct chat is named after the other
+                    // person, for both.
+                    name: room
+                        .name
+                        .clone()
+                        .or_else(|| opts.direct.is_none().then(|| room.display_name.clone())),
                     topic: room.topic.clone(),
                     alias: None,
-                    invite: Vec::new(),
+                    // Right away, so that the other person gets the keys of
+                    // the messages.
+                    invite: opts.direct.iter().cloned().collect(),
+                    direct: opts.direct.is_some(),
                     public: false,
                     encrypted: room.is_encrypted,
                 })
@@ -574,6 +689,11 @@ async fn import_room(
         progress.set_target(target.room_id())?;
     }
     report.target_room_id = Some(target.room_id().to_owned());
+    if let Some(user) = &opts.direct {
+        mark_direct(client, &target, user)
+            .await
+            .with_context(|| format!("cannot make {} a direct chat", target.room_id()))?;
+    }
 
     for message in &messages[start..] {
         let event_id = post(&target, archive, room, message, &progress, &mut limiter)

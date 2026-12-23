@@ -419,9 +419,90 @@ new_messages() {
     assert_equal "$(jq --arg r "$holder" '[.rooms[] | select(.room_id == $r and .complete)] | length' <<<"$output")" 1
 }
 
+# direct_with DEVICE USER: the rooms DEVICE's account has as direct chats with USER.
+direct_with() {
+    local token user_id
+    token=$(token_of "$1")
+    user_id=$(client_api "$token" /account/whoami | jq -r .user_id)
+    client_api "$token" "/user/$user_id/account_data/m.direct" | jq -c --arg u "$2" '.[$u] // []'
+}
+
+@test "a direct chat stays one with --direct, else there is a warning" {
+    alice_id=$(client_api "$(token_of a1)" /account/whoami | jq -r .user_id)
+    client_api "$(token_of a1)" "/user/$alice_id/account_data/m.direct" --request PUT \
+        --data "$(jq -nc --arg u "$bob" --arg r "$room" '{($u): [$r]}')" >/dev/null
+    other=$(mn_on a1 room create --name other)
+    export_archive --no-media >/dev/null
+
+    import_archive --dry-run
+    assert_success
+    assert_equal "$(grep -c "this is a direct chat" <<<"$stderr")" 1
+    assert_regex "$stderr" "\($room\): this is a direct chat"
+    group=$(mn_on n1 room create --name group)
+    import_archive --room "$room" --into "$group" --dry-run
+    assert_success
+    assert_regex "$stderr" "but $group is not"
+
+    import_archive --direct "$bob"
+    assert_failure
+    assert_regex "$stderr" "pick it with --room"
+    import_archive --room "$room" --direct "$alice_new"
+    assert_failure
+    assert_regex "$stderr" "not yourself"
+
+    import_archive --room "$room" --direct "$bob"
+    assert_success
+    refute_regex "$stderr" "this is a direct chat"
+    target=$(jq -r '.rooms[0].target_room_id' <<<"$output")
+    assert_equal "$(direct_with n1 "$bob")" "[\"$target\"]"
+
+    # Bob is invited to a direct chat, and can read what was posted before
+    # he joined.
+    invite=$(client_sync "$(token_of b1)" | jq -c --arg r "$target" --arg u "$bob" \
+        '.rooms.invite[$r].invite_state.events[] | select(.type == "m.room.member" and .state_key == $u)')
+    assert_equal "$(jq -r .content.is_direct <<<"$invite")" true
+    mn_on b1 room join "$target" >/dev/null
+    run --separate-stderr mn_on b1 --json messages --room "$target" --limit 100
+    assert_success
+    assert_equal "$(contents | jq length)" 5
+
+    # A second run goes on there, but not as a chat with someone else.
+    import_archive --room "$room" --direct "$bob"
+    assert_success
+    assert_equal "$(jq -r '.rooms[0].target_room_id' <<<"$output")" "$target"
+    assert_equal "$(jq -r '.rooms[0].posted' <<<"$output")" 0
+    import_archive --room "$room" --direct "$alice"
+    assert_failure
+    assert_regex "$(jq -r '.rooms[0].error' <<<"$output")" "no direct chat with $alice"
+
+    # If the room is missing in m.direct, a second run adds it.
+    client_api "$(token_of n1)" "/user/$alice_new/account_data/m.direct" --request PUT \
+        --data '{}' >/dev/null
+    import_archive --room "$room" --direct "$bob"
+    assert_success
+    assert_equal "$(direct_with n1 "$bob")" "[\"$target\"]"
+
+    # Picked by name, it is a new chat, too.
+    import_archive "$room" --restart --dry-run
+    assert_success
+    assert_regex "$stderr" "warning: this is a direct chat"
+    import_archive "$room" --direct "$bob" --restart --limit 1 --yes
+    assert_success
+    assert_regex "$stderr" "into a new direct chat with $bob"
+    assert_equal "$(direct_with n1 "$bob" | jq length)" 2
+}
+
 @test "an encrypted room is not imported into an unencrypted one" {
     export_archive >/dev/null
-    plain=$(mn_on n1 room create --unencrypted)
+    plain=$(mn_on n1 room create --unencrypted --name plain)
+
+    # Neither picked by name, nor in a dry run.
+    import_archive "$room" --into "$plain" --yes
+    assert_failure
+    assert_regex "$stderr" "not encrypted"
+    import_archive --into "$plain" --dry-run
+    assert_failure
+    assert_regex "$(jq -r '.rooms[0].error' <<<"$output")" "not encrypted"
 
     import_archive --into "$plain"
     assert_failure

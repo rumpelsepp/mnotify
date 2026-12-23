@@ -35,6 +35,8 @@ pub(crate) struct NewRoom {
     /// Local part of the alias, e.g. `ops` for `#ops:example.org`.
     pub(crate) alias: Option<String>,
     pub(crate) invite: Vec<OwnedUserId>,
+    /// A direct chat with those invited, who get the same power level.
+    pub(crate) direct: bool,
     /// Anyone can join (`public_chat`) instead of invite only (`private_chat`).
     pub(crate) public: bool,
     pub(crate) encrypted: bool,
@@ -194,14 +196,18 @@ impl super::Client {
     }
 
     /// Create a room we are the only member of; `invite` is invited right away.
+    /// The SDK adds a direct chat to `m.direct`, but only logs if that fails.
     pub(crate) async fn create_room(&self, opts: NewRoom) -> anyhow::Result<Room> {
         let mut request = create_room::v3::Request::new();
         request.name = opts.name;
         request.topic = opts.topic;
         request.room_alias_name = opts.alias;
         request.invite = opts.invite;
+        request.is_direct = opts.direct;
         request.preset = Some(if opts.public {
             RoomPreset::PublicChat
+        } else if opts.direct {
+            RoomPreset::TrustedPrivateChat
         } else {
             RoomPreset::PrivateChat
         });
