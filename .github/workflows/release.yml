@@ -1,0 +1,38 @@
+on:
+  # `just publish` creates the release; this adds the binaries to it.
+  release:
+    types: [published]
+
+name: release
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux-amd64:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      # The binary needs at least the glibc it was built against. Debian 12 has
+      # an older one (2.36) than the runner, so mn runs on more servers.
+      - name: Build mn
+        run: |
+          docker run --rm -e CARGO_TERM_COLOR -v "$PWD:/src" -w /src \
+            docker.io/library/rust:1-bookworm cargo build --release --locked
+
+      # No version in the name: releases/latest/download/ needs a stable one.
+      - name: Pack
+        run: |
+          target/release/mn --version
+          tar -czf mn-linux-amd64.tar.gz --owner=0 --group=0 \
+            LICENSE README.md -C target/release mn
+
+      - name: Upload
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: gh release upload "$TAG" mn-linux-amd64.tar.gz --clobber

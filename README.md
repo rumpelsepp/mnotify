@@ -52,6 +52,19 @@ no room management beyond creating and joining rooms.
   keyring, concurrent invocations
 - [Development](docs/development.md): build and tests
 
+## Install
+
+Each [release](https://github.com/rumpelsepp/mnotify/releases) after 0.4.3 comes
+with a binary for Linux on amd64 (glibc 2.36 or newer, e.g. Debian 12):
+
+```
+$ curl -LO https://github.com/rumpelsepp/mnotify/releases/latest/download/mn-linux-amd64.tar.gz
+$ tar -xzf mn-linux-amd64.tar.gz mn
+$ install -D mn ~/.local/bin/mn
+```
+
+For anything else, [build it yourself](#build).
+
 ## Quick start
 
 The typical setup is a dedicated bot account that lives on the server and

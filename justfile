@@ -67,7 +67,7 @@ release version notes="":
     fi
     echo "tagged v{{ version }}; publish it with: just publish {{ version }}"
 
-# Push the release commit and its tag, create the GitHub release from the tag message.
+# Push the release commit and its tag, create the GitHub release from the tag message; CI adds the binaries.
 publish version:
     git push --atomic origin master "v{{ version }}"
     gh release create "v{{ version }}" --verify-tag --title "mnotify {{ version }}" --notes-from-tag
