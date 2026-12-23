@@ -1,6 +1,9 @@
 /main
 /mnotify
 
+# Room archives from `mn export`
+*.tar.zst.age
+
 
 # Added by cargo
 
