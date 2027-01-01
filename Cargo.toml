@@ -28,7 +28,7 @@ qrcode = { version = "0.15.0", default-features = false, features = ["std"] }
 rand = "0.10.3"
 cli-prompts = "0.1.1"
 comfy-table = "8.0.1"
-rpassword = "7.2.0"
+rpassword = "8.0.0"
 rustix = { version = "1.1.6", features = ["termios"] }
 serde = { version = "1.0.152", features = ["derive"] }
 serde_json = "1.0.96"
